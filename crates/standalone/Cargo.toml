@@ -1,0 +1,19 @@
+[package]
+name = "revaanp-standalone"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "revaanp"
+path = "src/main.rs"
+
+[dependencies]
+# eframe com backends nativos (o workspace já inclui x11+wayland)
+eframe.workspace = true
+egui.workspace = true
+cpal.workspace = true
+revaanp-dsp.workspace = true
+revaanp-preset.workspace = true
+revaanp-ui.workspace = true

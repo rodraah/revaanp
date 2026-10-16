@@ -1,0 +1,5 @@
+/target
+*.vst3
+*.so
+.DS_Store
+# NOTA: Cargo.lock é commitado de propósito (builds reproduzíveis do app/plugin).

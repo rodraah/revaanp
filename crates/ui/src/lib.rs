@@ -1,0 +1,770 @@
+//! revaanp-ui: telas egui 0.31 compartilhadas (standalone + editor do plugin).
+//! O host (standalone/plugin) possui um [`Rig`] e chama [`show`] todo frame.
+use egui::{Context, Ui};
+use revaanp_dsp::{Chain, Gen, Model};
+use revaanp_preset::{Preset, PresetStore};
+use std::collections::HashSet;
+use std::time::Instant;
+
+fn cv_room(s: revaanp_preset::RoomSize) -> revaanp_dsp::RoomSize {
+    match s {
+        revaanp_preset::RoomSize::Small => revaanp_dsp::RoomSize::Small,
+        revaanp_preset::RoomSize::Medium => revaanp_dsp::RoomSize::Medium,
+        revaanp_preset::RoomSize::Large => revaanp_dsp::RoomSize::Large,
+    }
+}
+
+fn cv_rmode(s: revaanp_preset::ReverbMode) -> revaanp_dsp::RoomMode {
+    match s {
+        revaanp_preset::ReverbMode::Hall => revaanp_dsp::RoomMode::Hall,
+        revaanp_preset::ReverbMode::Plate => revaanp_dsp::RoomMode::Plate,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Amp,
+    Cab,
+    Delay,
+    Reverb,
+}
+
+/// Estado serializável p/ undo/redo (espelha Preset + tela atual).
+#[derive(Debug, Clone)]
+pub struct Snap {
+    pub preset: Preset,
+    pub screen: Screen,
+}
+
+pub struct Rig {
+    pub dsp: Chain,
+    pub store: PresetStore,
+    pub current: Preset,
+    pub current_is_factory: bool,
+    pub screen: Screen,
+    pub amp_label: String,
+    pub ir_label: String,
+    undo: Vec<Snap>,
+    redo: Vec<Snap>,
+    clean: Preset, // estado no momento do último push (p/ coalescer undo)
+    dirty_since: Option<(Instant, u64)>,
+    seq: u64,
+    pub sr: f32, // taxa do host; motor amX segue 44100 + reamostra fora
+    pub locked: HashSet<String>,
+    pub lock_on: bool,
+    pub status: String,
+    last_tap: Option<Instant>,
+    amp_dir_files: Vec<String>,
+    amp_dir_pos: usize,
+    ir_dir_files: Vec<String>,
+    ir_dir_pos: usize,
+}
+
+impl Rig {
+    pub fn new() -> Self {
+        let store = PresetStore::new().unwrap_or_else(|_| PresetStore::empty());
+        let current = store.factory.first().cloned().unwrap_or_default();
+        let mut r = Self {
+            dsp: Chain::new(),
+            store,
+            current: current.clone(),
+            current_is_factory: true,
+            screen: Screen::Amp,
+            amp_label: "(nenhum)".into(),
+            ir_label: "(nenhum)".into(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            clean: current,
+            dirty_since: None,
+            seq: 0,
+            sr: 44100.0,
+            locked: HashSet::new(),
+            lock_on: false,
+            status: String::new(),
+            last_tap: None,
+            amp_dir_files: Vec::new(),
+            amp_dir_pos: 0,
+            ir_dir_files: Vec::new(),
+            ir_dir_pos: 0,
+        };
+        r.apply(&r.current.clone(), true);
+        r.undo.clear();
+        r
+    }
+
+    fn push_state(&mut self, s: Preset) {
+        self.undo.push(Snap {
+            preset: s,
+            screen: self.screen,
+        });
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.clean = self.current.clone();
+        self.dirty_since = None;
+        self.seq += 1;
+    }
+
+    pub fn push_undo(&mut self) {
+        let s = self.current.clone();
+        self.push_state(s);
+    }
+
+    /// Chamado no fim do frame: coalesce edições contínuas (sliders).
+    fn coalesce(&mut self) {
+        if self.current == self.clean {
+            self.dirty_since = None;
+            return;
+        }
+        match self.dirty_since {
+            None => {
+                self.dirty_since = Some((Instant::now(), self.seq));
+            }
+            Some((t, sq)) if sq == self.seq && t.elapsed().as_secs_f32() > 1.5 => {
+                let s = self.clean.clone();
+                self.push_state(s);
+            }
+            Some(_) => {
+                // push discreto no meio da edição: recomeça a contagem
+                self.dirty_since = Some((Instant::now(), self.seq));
+            }
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(s) = self.undo.pop() {
+            self.redo.push(Snap {
+                preset: self.current.clone(),
+                screen: self.screen,
+            });
+            self.apply(&s.preset, false);
+            self.screen = s.screen;
+            self.clean = self.current.clone();
+            self.dirty_since = None;
+            self.seq += 1;
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(s) = self.redo.pop() {
+            self.undo.push(Snap {
+                preset: self.current.clone(),
+                screen: self.screen,
+            });
+            self.apply(&s.preset, false);
+            self.screen = s.screen;
+            self.clean = self.current.clone();
+            self.dirty_since = None;
+            self.seq += 1;
+        }
+    }
+
+    /// Carrega captura (amXData, legacy ou cru). Atualiza label + lista da pasta.
+    pub fn load_amp(&mut self, path: &str) -> bool {
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("amp: {}", e);
+                return false;
+            }
+        };
+        let m = Model::load_amxdata(&bytes).or_else(|_| {
+            let g = if path.ends_with(".am3") {
+                Gen::Am3
+            } else if path.ends_with(".am4") {
+                Gen::Am4
+            } else {
+                Gen::Am2
+            };
+            Model::load_raw(&bytes, g)
+        });
+        match m {
+            Ok(mut model) => {
+                for _ in 0..1500 {
+                    model.process(0.0);
+                }
+                let gen = model.generation();
+                self.dsp.lanes[0].amp = Some(model);
+                // estéreo: duplica coeficientes com estados independentes
+                self.dsp.lanes[1].amp = self.dsp.lanes[0].amp.clone();
+                if let Some(a) = self.dsp.lanes[1].amp.as_mut() {
+                    a.reset();
+                }
+                self.dsp.lanes[0].amp_on = true;
+                self.current.amp_path = path.to_string();
+                self.amp_label = format!("{:?} {}", gen, short_name(path));
+                self.refresh_amp_dir(path);
+                self.status = "amp ok".into();
+                true
+            }
+            Err(e) => {
+                self.status = format!("amp: {}", e);
+                false
+            }
+        }
+    }
+
+    /// Carrega IR WAV (máx 16384 taps).
+    pub fn load_ir(&mut self, path: &str) -> bool {
+        match wav_mono_44100(path) {
+            Ok(mut taps) => {
+                if taps.len() > 16384 {
+                    taps.truncate(16384);
+                }
+                for l in self.dsp.lanes.iter_mut() {
+                    l.ir.set(&taps);
+                }
+                self.current.ir_path = path.to_string();
+                self.ir_label = short_name(path).to_string();
+                self.refresh_ir_dir(path);
+                self.status = format!("ir ok ({} taps)", taps.len());
+                true
+            }
+            Err(e) => {
+                self.status = format!("ir: {}", e);
+                false
+            }
+        }
+    }
+
+    fn refresh_amp_dir(&mut self, path: &str) {
+        self.amp_dir_files = sib_files(path, &["am2data", "am3data", "am4data", "am2", "am3"]);
+        self.amp_dir_pos = self
+            .amp_dir_files
+            .iter()
+            .position(|p| p == path)
+            .unwrap_or(0);
+    }
+
+    fn refresh_ir_dir(&mut self, path: &str) {
+        self.ir_dir_files = sib_files(path, &["wav", "aif", "aiff", "flac"]);
+        self.ir_dir_pos = self
+            .ir_dir_files
+            .iter()
+            .position(|p| p == path)
+            .unwrap_or(0);
+    }
+
+    pub fn browse_amp(&mut self, dir: i32) {
+        if self.amp_dir_files.is_empty() {
+            return;
+        }
+        let n = self.amp_dir_files.len() as i32;
+        self.amp_dir_pos = (self.amp_dir_pos as i32 + dir).rem_euclid(n) as usize;
+        let p = self.amp_dir_files[self.amp_dir_pos].clone();
+        self.push_undo();
+        self.load_amp(&p);
+    }
+
+    pub fn browse_ir(&mut self, dir: i32) {
+        if self.ir_dir_files.is_empty() {
+            return;
+        }
+        let n = self.ir_dir_files.len() as i32;
+        self.ir_dir_pos = (self.ir_dir_pos as i32 + dir).rem_euclid(n) as usize;
+        let p = self.ir_dir_files[self.ir_dir_pos].clone();
+        self.push_undo();
+        self.load_ir(&p);
+    }
+
+    /// Dois toques definem o tempo livre do delay (sem depender do transporte do host).
+    pub fn tap_tempo(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_tap {
+            let ms = now.duration_since(last).as_secs_f32() * 1000.0;
+            if (150.0..=3000.0).contains(&ms) {
+                self.push_undo();
+                self.current.delay.time_ms = ms;
+                self.current.delay.sync = false;
+                self.status = format!("tap: {:.0} ms ({:.1} BPM)", ms, 60000.0 / ms);
+            } else {
+                self.status = "tap ignorado (intervalo esperado 150–3000 ms)".into();
+            }
+        } else {
+            self.status = "toque novamente para definir o tempo".into();
+        }
+        self.last_tap = Some(now);
+    }
+
+    /// Aplica preset respeitando o lock da barra superior.
+    pub fn apply(&mut self, p: &Preset, _initial: bool) {
+        let locked_paths = self.lock_on && self.locked.contains("amp");
+        let locked_ir = self.lock_on && self.locked.contains("ir");
+        let old_amp = self.current.amp_path.clone();
+        let old_ir = self.current.ir_path.clone();
+        self.current = p.clone();
+        if locked_paths {
+            self.current.amp_path = old_amp;
+        }
+        if locked_ir {
+            self.current.ir_path = old_ir;
+        }
+        self.sync_dsp();
+        if !locked_paths && !self.current.amp_path.is_empty() {
+            self.load_amp(&self.current.amp_path.clone());
+        }
+        if !locked_ir && !self.current.ir_path.is_empty() {
+            self.load_ir(&self.current.ir_path.clone());
+        }
+    }
+
+    /// Empurra parâmetros p/ o DSP (todo frame; sem realloc no caminho quente).
+    pub fn sync_dsp(&mut self) {
+        let sr = self.sr;
+        let p = self.current.clone();
+        self.dsp.util.input_db = p.input_db;
+        self.dsp.util.output_db = p.output_db;
+        self.dsp.util.gate_thr = p.gate_thr;
+        self.dsp.util.stereo = p.stereo;
+        self.dsp.cab.on = p.cab_on;
+        self.dsp.cab.level_db = p.cab_level_db;
+        self.dsp.cab.lowcut = p.cab_lowcut;
+        self.dsp.cab.highcut = p.cab_highcut;
+        self.dsp.cab.room_send = p.room_send;
+        self.dsp.cab.room_size = cv_room(p.room_size);
+        for l in self.dsp.lanes.iter_mut() {
+            l.eq.low_freq = p.eq.low_freq;
+            l.eq.low_gain = p.eq.low_gain;
+            l.eq.mid_freq = p.eq.mid_freq;
+            l.eq.mid_gain = p.eq.mid_gain;
+            l.eq.mid_q = p.eq.mid_q;
+            l.eq.high_freq = p.eq.high_freq;
+            l.eq.high_gain = p.eq.high_gain;
+            l.eq.update(sr);
+            l.ir_level = 1.0;
+            l.update_cab_filters(p.cab_lowcut, p.cab_highcut, sr);
+            l.room.send = p.room_send;
+            let rs = cv_room(p.room_size);
+            if l.room.size != rs {
+                l.room.set_size(rs);
+            }
+            l.delay.on = p.delay.on;
+            l.delay.sync = p.delay.sync;
+            l.delay.pingpong = p.delay.pingpong;
+            l.delay.time_ms = p.delay.time_ms;
+            l.delay.beats = p.delay.beats;
+            l.delay.feedback = p.delay.feedback;
+            l.delay.mix = p.delay.mix;
+            l.delay.set_tone(p.delay.tone);
+            let rm = cv_rmode(p.reverb.mode);
+            if l.reverb.mode != rm {
+                l.reverb.mode = rm;
+                l.reverb.reset();
+            }
+            l.reverb.on = p.reverb.on;
+            l.reverb.mix = p.reverb.mix;
+            l.reverb.predelay_ms = p.reverb.predelay_ms;
+            l.reverb.decay = p.reverb.decay;
+            l.reverb.lowcut = p.reverb.lowcut;
+            l.reverb.highcut = p.reverb.highcut;
+            l.reverb.update_filters();
+            l.gate.threshold_db = p.gate_thr;
+        }
+    }
+
+    /// Troca taxa do host (recalcula filtros; motor amX segue 44100).
+    pub fn set_sr(&mut self, sr: f32) {
+        self.sr = sr;
+        self.dsp.set_sr(sr);
+        self.sync_dsp();
+    }
+}
+
+fn short_name(p: &str) -> &str {
+    p.rsplit('/').next().unwrap_or(p)
+}
+
+fn sib_files(path: &str, exts: &[&str]) -> Vec<String> {
+    let dir = match std::path::Path::new(path).parent() {
+        Some(d) => d.to_path_buf(),
+        None => return Vec::new(),
+    };
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let pp = e.path();
+            if let Some(ex) = pp.extension().and_then(|s| s.to_str()) {
+                if exts.iter().any(|w| ex.eq_ignore_ascii_case(w)) {
+                    out.push(pp.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Lê WAV mono PCM16/24/32f → f32 @44100 (reamostra linear se preciso).
+pub fn wav_mono_44100(path: &str) -> Result<Vec<f32>, String> {
+    let d = std::fs::read(path).map_err(|e| e.to_string())?;
+    if d.len() < 44 || &d[0..4] != b"RIFF" || &d[8..12] != b"WAVE" {
+        return Err("não é WAV".into());
+    }
+    let (mut fmt, mut ch, mut sr, mut bits) = (0, 0, 0, 0);
+    let (mut dlen, mut dpos) = (0, 0);
+    let mut i = 12;
+    while i + 8 <= d.len() {
+        let sz = u32::from_le_bytes([d[i + 4], d[i + 5], d[i + 6], d[i + 7]]) as usize;
+        if &d[i..i + 4] == b"fmt " {
+            fmt = u16::from_le_bytes([d[i + 8], d[i + 9]]) as i32;
+            ch = u16::from_le_bytes([d[i + 10], d[i + 11]]) as i32;
+            sr = u32::from_le_bytes([d[i + 12], d[i + 13], d[i + 14], d[i + 15]]) as i32;
+            bits = u16::from_le_bytes([d[i + 22], d[i + 23]]) as i32;
+        } else if &d[i..i + 4] == b"data" {
+            dlen = sz;
+            dpos = i + 8;
+            break;
+        }
+        i += 8 + sz + (sz & 1);
+    }
+    if dpos == 0 || (fmt != 1 && fmt != 3) || (bits != 16 && bits != 24 && bits != 32) {
+        return Err("formato não suportado".into());
+    }
+    let bps = bits as usize / 8;
+    let nfr = dlen / (bps * ch as usize);
+    let mut o = Vec::with_capacity(nfr);
+    for k in 0..nfr {
+        let mut s = 0.0;
+        for c in 0..ch as usize {
+            let p = dpos + (k * ch as usize + c) * bps;
+            let v = if bits == 16 {
+                i16::from_le_bytes([d[p], d[p + 1]]) as f64 / 32768.0
+            } else if bits == 24 {
+                let mut x = (d[p] as i32) | ((d[p + 1] as i32) << 8) | ((d[p + 2] as i32) << 16);
+                if x & 0x800000 != 0 {
+                    x |= !0xffffff;
+                }
+                x as f64 / 8388608.0
+            } else {
+                f32::from_le_bytes([d[p], d[p + 1], d[p + 2], d[p + 3]]) as f64
+            };
+            s += v;
+        }
+        o.push((s / ch as f64) as f32);
+    }
+    if sr != 44100 && sr > 0 {
+        let no = (nfr as f64 * 44100.0 / sr as f64) as usize;
+        let mut r = Vec::with_capacity(no);
+        for k in 0..no {
+            let pos = k as f64 * sr as f64 / 44100.0;
+            let j = pos as usize;
+            let fr = (pos - j as f64) as f32;
+            let a = o[j.min(nfr - 1)];
+            let b = o[(j + 1).min(nfr - 1)];
+            r.push(a + (b - a) * fr);
+        }
+        return Ok(r);
+    }
+    Ok(o)
+}
+
+// ---------------- telas ----------------
+
+fn db_slider(ui: &mut Ui, label: &str, v: &mut f32, min: f32, max: f32) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::Slider::new(v, min..=max).suffix(" dB").step_by(0.5));
+    });
+}
+
+fn pct_slider(ui: &mut Ui, label: &str, v: &mut f32, max: f32) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::Slider::new(v, 0.0..=max));
+    });
+}
+
+fn screen_amp(ui: &mut Ui, r: &mut Rig) {
+    ui.heading("Amplificador");
+    ui.horizontal(|ui| {
+        ui.label(format!("Arquivo: {}", r.amp_label));
+        if ui.button("⏮").clicked() {
+            r.push_undo();
+            r.browse_amp(-1);
+        }
+        if ui.button("⏭").clicked() {
+            r.push_undo();
+            r.browse_amp(1);
+        }
+        if ui.button("Carregar…").clicked() {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("amX", &["am2data", "am3data", "am4data", "am2", "am3"])
+                .pick_file()
+            {
+                r.push_undo();
+                r.load_amp(&p.to_string_lossy());
+            }
+        }
+    });
+    let p = &mut r.current;
+    ui.checkbox(&mut r.dsp.lanes[0].amp_on, "Amp ativo");
+    ui.separator();
+    ui.label("EQ semi-paramétrica");
+    egui::Grid::new("eq").show(ui, |ui| {
+        ui.label("Low");
+        ui.add(egui::Slider::new(&mut p.eq.low_freq, 40.0..=500.0).suffix(" Hz"));
+        ui.add(egui::Slider::new(&mut p.eq.low_gain, -15.0..=15.0).suffix(" dB"));
+        ui.end_row();
+        ui.label("Mid");
+        ui.add(egui::Slider::new(&mut p.eq.mid_freq, 200.0..=5000.0).suffix(" Hz"));
+        ui.add(egui::Slider::new(&mut p.eq.mid_gain, -15.0..=15.0).suffix(" dB"));
+        ui.add(egui::Slider::new(&mut p.eq.mid_q, 0.3..=4.0));
+        ui.end_row();
+        ui.label("High");
+        ui.add(egui::Slider::new(&mut p.eq.high_freq, 1500.0..=12000.0).suffix(" Hz"));
+        ui.add(egui::Slider::new(&mut p.eq.high_gain, -15.0..=15.0).suffix(" dB"));
+        ui.end_row();
+    });
+}
+
+fn screen_cab(ui: &mut Ui, r: &mut Rig) {
+    ui.heading("Gabinete (IR)");
+    ui.horizontal(|ui| {
+        ui.label(format!("IR: {}", r.ir_label));
+        if ui.button("⏮").clicked() {
+            r.push_undo();
+            r.browse_ir(-1);
+        }
+        if ui.button("⏭").clicked() {
+            r.push_undo();
+            r.browse_ir(1);
+        }
+        if ui.button("Carregar…").clicked() {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("IR", &["wav", "aif", "aiff", "flac"])
+                .pick_file()
+            {
+                r.push_undo();
+                r.load_ir(&p.to_string_lossy());
+            }
+        }
+    });
+    let p = &mut r.current;
+    ui.checkbox(&mut p.cab_on, "Cab ativo");
+    db_slider(ui, "Nível", &mut p.cab_level_db, -24.0, 12.0);
+    ui.horizontal(|ui| {
+        ui.label("Low-cut");
+        ui.add(egui::Slider::new(&mut p.cab_lowcut, 0.0..=500.0).suffix(" Hz"));
+        ui.label("High-cut");
+        ui.add(egui::Slider::new(&mut p.cab_highcut, 2000.0..=20000.0).suffix(" Hz"));
+    });
+    ui.separator();
+    ui.label("Ambiência de sala (envio pós-cab)");
+    pct_slider(ui, "Envio", &mut p.room_send, 1.0);
+    ui.horizontal(|ui| {
+        ui.label("Sala");
+        ui.selectable_value(&mut p.room_size, revaanp_preset::RoomSize::Small, "Small");
+        ui.selectable_value(&mut p.room_size, revaanp_preset::RoomSize::Medium, "Medium");
+        ui.selectable_value(&mut p.room_size, revaanp_preset::RoomSize::Large, "Large");
+    });
+}
+
+fn screen_delay(ui: &mut Ui, r: &mut Rig) {
+    ui.heading("Delay");
+    let p = &mut r.current;
+    ui.checkbox(&mut p.delay.on, "Ativo");
+    ui.checkbox(&mut p.delay.sync, "Sync tempo (DAW/BPM)");
+    ui.checkbox(&mut p.delay.pingpong, "Ping-pong");
+    if p.delay.sync {
+        ui.horizontal(|ui| {
+            ui.label("Tempo");
+            ui.add(egui::Slider::new(&mut p.delay.beats, 0.25..=4.0).suffix(" batidas"));
+        });
+    } else {
+        ui.horizontal(|ui| {
+            ui.label("Tempo");
+            ui.add(egui::Slider::new(&mut p.delay.time_ms, 1.0..=1500.0).suffix(" ms"));
+        });
+    }
+    pct_slider(ui, "Feedback", &mut p.delay.feedback, 0.9);
+    pct_slider(ui, "Mix", &mut p.delay.mix, 1.0);
+    pct_slider(ui, "Timbre", &mut p.delay.tone, 1.0);
+    if ui.button("Tap tempo").clicked() {
+        r.tap_tempo();
+    }
+}
+
+fn screen_reverb(ui: &mut Ui, r: &mut Rig) {
+    ui.heading("Reverb");
+    let p = &mut r.current;
+    ui.checkbox(&mut p.reverb.on, "Ativo");
+    ui.horizontal(|ui| {
+        ui.label("Modo");
+        ui.selectable_value(&mut p.reverb.mode, revaanp_preset::ReverbMode::Hall, "Hall");
+        ui.selectable_value(
+            &mut p.reverb.mode,
+            revaanp_preset::ReverbMode::Plate,
+            "Plate",
+        );
+    });
+    pct_slider(ui, "Mix", &mut p.reverb.mix, 1.0);
+    ui.horizontal(|ui| {
+        ui.label("Pré-delay");
+        ui.add(egui::Slider::new(&mut p.reverb.predelay_ms, 0.0..=200.0).suffix(" ms"));
+    });
+    pct_slider(ui, "Decaimento", &mut p.reverb.decay, 0.98);
+    ui.horizontal(|ui| {
+        ui.label("Corte graves");
+        ui.add(egui::Slider::new(&mut p.reverb.lowcut, 0.0..=800.0).suffix(" Hz"));
+        ui.label("Corte agudos");
+        ui.add(egui::Slider::new(&mut p.reverb.highcut, 1000.0..=20000.0).suffix(" Hz"));
+    });
+}
+
+fn bar_preset(ui: &mut Ui, r: &mut Rig) {
+    ui.horizontal(|ui| {
+        if ui.button("⏮").clicked() {
+            step_preset(r, -1);
+        }
+        // seletor
+        let names = r.store.list_names();
+        let mut sel = r.current.name.clone();
+        egui::ComboBox::from_id_salt("preset_cb")
+            .selected_text(&sel)
+            .show_ui(ui, |ui| {
+                for n in &names {
+                    ui.selectable_value(&mut sel, n.clone(), n);
+                }
+            });
+        if sel != r.current.name {
+            r.push_undo();
+            if let Some(p) = r.store.get(&sel) {
+                let p = p.clone();
+                r.current_is_factory = r.store.factory.iter().any(|f| f.name == sel);
+                r.apply(&p, false);
+            }
+        }
+        if ui.button("⏭").clicked() {
+            step_preset(r, 1);
+        }
+        // favorito
+        let fav = r.current.favorite;
+        if ui.selectable_label(fav, "★").clicked() {
+            r.push_undo();
+            r.current.favorite = !fav;
+        }
+        if ui.button("Salvar").clicked() {
+            if r.current_is_factory {
+                r.status = "fábrica: use Salvar como".into();
+            } else {
+                match r.store.save_user(&r.current) {
+                    Ok(()) => r.status = "preset salvo".into(),
+                    Err(e) => r.status = format!("salvar: {}", e),
+                }
+            }
+        }
+        if ui.button("Salvar como…").clicked() {
+            if r.current.name.trim().is_empty() {
+                r.status = "informe um nome antes de salvar".into();
+            } else {
+                r.push_undo();
+                match r.store.save_user(&r.current) {
+                    Ok(()) => {
+                        r.current_is_factory = false;
+                        r.status = "preset salvo como usuário".into();
+                    }
+                    Err(e) => r.status = format!("salvar como: {}", e),
+                }
+            }
+        }
+    });
+    // linha de nome p/ salvar-como + editar/excluir (usuário)
+    ui.horizontal(|ui| {
+        ui.label("Nome:");
+        let mut nm = r.current.name.clone();
+        if ui.text_edit_singleline(&mut nm).changed() {
+            r.current.name = nm;
+        }
+        if !r.current_is_factory {
+            if ui.button("Excluir").clicked() {
+                let n = r.current.name.clone();
+                match r.store.delete_user(&n) {
+                    Ok(()) => {
+                        r.status = "preset excluído".into();
+                        if let Some(p) = r.store.factory.first() {
+                            let p = p.clone();
+                            r.current = p;
+                            r.current_is_factory = true;
+                            r.apply(&r.current.clone(), false);
+                        }
+                    }
+                    Err(e) => r.status = format!("excluir: {}", e),
+                }
+            }
+        } else {
+            ui.label("(fábrica: protegido)");
+        }
+    });
+}
+
+fn step_preset(r: &mut Rig, dir: i32) {
+    let names = r.store.list_names();
+    if names.is_empty() {
+        return;
+    }
+    let pos = names.iter().position(|n| *n == r.current.name).unwrap_or(0) as i32;
+    let nx = (pos + dir).rem_euclid(names.len() as i32) as usize;
+    r.push_undo();
+    if let Some(p) = r.store.get(&names[nx]) {
+        let p = p.clone();
+        r.current_is_factory = r.store.factory.iter().any(|f| f.name == names[nx]);
+        r.apply(&p, false);
+    }
+}
+
+fn bar_util(ui: &mut Ui, r: &mut Rig) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        let p = &mut r.current;
+        ui.label("In");
+        ui.add(egui::Slider::new(&mut p.input_db, -24.0..=24.0).suffix(" dB"));
+        ui.label("Gate");
+        ui.add(egui::Slider::new(&mut p.gate_thr, -80.0..=0.0).suffix(" dB"));
+        ui.label("Out");
+        ui.add(egui::Slider::new(&mut p.output_db, -24.0..=24.0).suffix(" dB"));
+        ui.checkbox(&mut p.stereo, "Estéreo");
+        if ui.button("⤺").clicked() {
+            r.undo();
+        }
+        if ui.button("⤻").clicked() {
+            r.redo();
+        }
+        ui.checkbox(&mut r.lock_on, "Lock amp/IR");
+        if r.lock_on {
+            r.locked.insert("amp".into());
+            r.locked.insert("ir".into());
+        } else {
+            r.locked.clear();
+        }
+    });
+    if !r.status.is_empty() {
+        ui.label(&r.status);
+    }
+}
+
+/// Desenha a UI completa. Chamar todo frame; `changed` indica edição p/ undo.
+pub fn show(ctx: &Context, r: &mut Rig) {
+    egui::TopBottomPanel::top("top").show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut r.screen, Screen::Amp, "Amp");
+            ui.selectable_value(&mut r.screen, Screen::Cab, "Cab");
+            ui.selectable_value(&mut r.screen, Screen::Delay, "Delay");
+            ui.selectable_value(&mut r.screen, Screen::Reverb, "Reverb");
+        });
+        bar_preset(ui, r);
+    });
+    egui::TopBottomPanel::bottom("util").show(ctx, |ui| {
+        bar_util(ui, r);
+    });
+    egui::CentralPanel::default().show(ctx, |ui| {
+        match r.screen {
+            Screen::Amp => screen_amp(ui, r),
+            Screen::Cab => screen_cab(ui, r),
+            Screen::Delay => screen_delay(ui, r),
+            Screen::Reverb => screen_reverb(ui, r),
+        }
+        r.sync_dsp();
+        r.coalesce();
+    });
+}

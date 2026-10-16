@@ -1,0 +1,22 @@
+[package]
+name = "revaanp-plugin"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+nih_plug.workspace = true
+nih_plug_egui.workspace = true
+egui.workspace = true
+revaanp-dsp.workspace = true
+revaanp-preset.workspace = true
+revaanp-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+vst3-host = "0.10"
