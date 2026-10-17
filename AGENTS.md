@@ -1,8 +1,18 @@
 # Revaanp
 
+## General
+
+Amp de guitarra ANN em Rust: DSP amX nativo, app standalone e plugin VST3/CLAP.
+O MVP foca Linux e na cadeia `AMP → IR/EQ → Delay → Reverb`.
+
 - Workspace Rust (MSRV 1.80): `crates/dsp` = amX/DSP, `crates/preset` = JSON presets, `crates/ui` = shared egui UI, `crates/standalone` = eframe/CPAL app, `crates/plugin` = nih-plug VST3/CLAP plugin.
 - DSP runs internally at 44.1 kHz; callers handle conversion to/from host or device sample rates. Keep standalone and plugin behavior aligned through the shared `ui` and `dsp` crates.
 - `Cargo.lock` is intentionally tracked; `nih-plug` and `nih_plug_egui` are pinned to the same Git revision in the workspace manifest. Preserve both choices unless dependency updates are intended.
+
+## Important files
+
+`TODO.md` - Things yet-to-do. **KEEP UPDATED**.
+`SPEC-GERAL.md` - Spec for the APP (mostly done).
 
 ## Commands
 
