@@ -299,93 +299,173 @@ impl Default for RevaanpParams {
 }
 
 // ---------------------------------------------------------------------------
-// Reamostrador linear com estado (host <-> 44100)
+// Reamostragem host <-> motor (44100)
 // ---------------------------------------------------------------------------
 
-/// Interpolador linear por streaming: produz sempre exatamente `out.len()`
-/// amostras a partir do fluxo `carry ++ input`, retendo 1..8 amostras.
-/// Borda além do disponível repete a última amostra (seguro, raro — ver
-/// cálculo de `M` em [`Revaanp::process`]). Sem alocação: cauda em array fixo.
+/// Reamostra o bloco do host para o motor (44100 Hz) e de volta à taxa do host.
+///
+/// Uma única linha de tempo: o nº de quadros do motor é ditado pela fase de
+/// saída e a entrada é consumida por um anel com fase própria — a mesma
+/// matemática do app standalone, estável em qualquer taxa. O esquema anterior
+/// (`m = ceil(n*ratio) + 2` com cauda de 8 amostras) acumulava deriva de ~1
+/// amostra por bloco e degenerava em ruído fora de 44.1 kHz.
 #[derive(Debug, Clone)]
-struct LinResampler {
-    /// Amostras de entrada por amostra de saída.
-    step: f64,
-    /// Posição fracionária de leitura (relativa ao início de `carry`).
-    pos: f64,
-    /// Cauda não consumida do bloco anterior (1..8 amostras válidas).
-    carry: [f32; 8],
-    carry_len: usize,
+struct RateIo {
+    /// `false` = host já a 44100: caminho direto, sem anel nem fases.
+    enabled: bool,
+    /// Quadros do host por quadro do motor.
+    in_step: f64,
+    in_phase: f64,
+    in_prev: [f32; 2],
+    in_cur: [f32; 2],
+    /// Última amostra vista (hold quando o anel esvazia).
+    last: [f32; 2],
+    /// Quadros do motor por quadro do host.
+    out_step: f64,
+    out_phase: f64,
+    out_prev: [f32; 2],
+    out_cur: [f32; 2],
+    /// Anel de entrada do host (capacidade fixa, sem alocação em regime).
+    ring: Vec<[f32; 2]>,
+    head: usize,
+    len: usize,
+    /// Quadros descartados por anel cheio (não deve ocorrer em regime).
+    dropped: u64,
 }
 
-impl Default for LinResampler {
+impl Default for RateIo {
     fn default() -> Self {
         Self {
-            step: 1.0,
-            pos: 0.0,
-            carry: [0.0; 8],
-            carry_len: 0,
+            enabled: false,
+            in_step: 1.0,
+            in_phase: 0.0,
+            in_prev: [0.0; 2],
+            in_cur: [0.0; 2],
+            last: [0.0; 2],
+            out_step: 1.0,
+            out_phase: 0.0,
+            out_prev: [0.0; 2],
+            out_cur: [0.0; 2],
+            ring: Vec::new(),
+            head: 0,
+            len: 0,
+            dropped: 0,
         }
     }
 }
 
-impl LinResampler {
-    fn configure(&mut self, step: f64) {
-        self.step = step;
-        self.pos = 0.0;
-        self.carry_len = 0;
+impl RateIo {
+    /// Configura para a taxa do host; `capacity` = maior bloco do host + folga.
+    fn configure(&mut self, host_sr: f64, capacity: usize) {
+        self.enabled = (host_sr - ENGINE_SR as f64).abs() >= 0.5;
+        self.in_step = host_sr / ENGINE_SR as f64;
+        self.out_step = ENGINE_SR as f64 / host_sr;
+        // Anel modesto: blocos maiores que ele são processados em fatias
+        // (metade do anel por vez, p/ a sobra de um bloco nunca estourar).
+        self.ring
+            .resize(capacity.clamp(1024, 1 << 16), [0.0; 2]);
+        self.reset();
     }
 
     fn reset(&mut self) {
-        self.pos = 0.0;
-        self.carry_len = 0;
+        self.in_phase = 0.0;
+        self.out_phase = 0.0;
+        self.in_prev = [0.0; 2];
+        self.in_cur = [0.0; 2];
+        self.out_prev = [0.0; 2];
+        self.out_cur = [0.0; 2];
+        self.last = [0.0; 2];
+        self.head = 0;
+        self.len = 0;
+        self.dropped = 0;
     }
 
-    /// `out.len() >= 1` (invariante do chamador; com `out` vazio nada faz).
-    fn process(&mut self, input: &[f32], out: &mut [f32]) {
-        if out.is_empty() {
-            return;
+    fn push(&mut self, l: f32, r: f32) {
+        if self.ring.is_empty() {
+            return; // nunca em regime (`configure` dimensiona o anel).
         }
-        let c = self.carry_len;
-        let total = c + input.len();
-        if total == 0 {
-            out.fill(0.0);
-            self.pos = 0.0;
-            return;
+        if self.len == self.ring.len() {
+            // Anel cheio: descarta o mais antigo (não deve acontecer em regime).
+            self.head = (self.head + 1) % self.ring.len();
+            self.len -= 1;
+            self.dropped += 1;
         }
-        let last =
-            input
-                .last()
-                .copied()
-                .unwrap_or_else(|| if c > 0 { self.carry[c - 1] } else { 0.0 });
-        let at = |carry: &[f32; 8], i: usize| -> f32 {
-            if i < c {
-                carry[i]
-            } else {
-                input.get(i - c).copied().unwrap_or(last)
+        let idx = (self.head + self.len) % self.ring.len();
+        self.ring[idx] = [l, r];
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<[f32; 2]> {
+        if self.len == 0 {
+            return None;
+        }
+        let v = self.ring[self.head];
+        self.head = (self.head + 1) % self.ring.len();
+        self.len -= 1;
+        Some(v)
+    }
+
+    /// Um quadro do motor: consome o anel de entrada conforme a fase e processa.
+    fn engine_frame(&mut self, dsp: &mut Chain) -> [f32; 2] {
+        self.in_phase += self.in_step;
+        while self.in_phase >= 1.0 {
+            self.in_prev = self.in_cur;
+            match self.pop() {
+                Some(v) => {
+                    self.in_cur = v;
+                    self.last = v;
+                }
+                None => self.in_cur = self.last,
             }
-        };
-        let mut p = self.pos;
-        for o in out.iter_mut() {
-            let i = p as usize;
-            let f = (p - i as f64) as f32;
-            let a = at(&self.carry, i);
-            *o = a + (at(&self.carry, i + 1) - a) * f;
-            p += self.step;
+            self.in_phase -= 1.0;
         }
-        // Retém a partir do início da última saída (garante 1..8 amostras).
-        let mut k = (p - self.step).floor().max(0.0) as usize;
-        k = k.min(total.saturating_sub(1));
-        if total > 8 {
-            k = k.max(total - 8);
+        let t = self.in_phase as f32;
+        let l = self.in_prev[0] + (self.in_cur[0] - self.in_prev[0]) * t;
+        let r = self.in_prev[1] + (self.in_cur[1] - self.in_prev[1]) * t;
+        let (a, b) = dsp.process(l, r, ENGINE_SR);
+        [a, b]
+    }
+
+    /// Processa o bloco do host in-place: empurra a entrada, gera quadros do
+    /// motor sob demanda e escreve a saída reamostrada em `chans`. Fatia o
+    /// bloco no tamanho do anel (um host pode mandar mais do que anunciou).
+    fn process(&mut self, dsp: &mut Chain, chans: &mut [&mut [f32]]) {
+        let n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
+        if n == 0 || self.ring.is_empty() {
+            return;
         }
-        let mut tail = [0.0f32; 8];
-        let nk = (total - k).min(8);
-        for (d, s) in tail.iter_mut().zip((k..k + nk).map(|i| at(&self.carry, i))) {
-            *d = s;
+        let mono = chans.len() == 1;
+        let chunk = (self.ring.len() / 2).max(1);
+        let mut off = 0;
+        while off < n {
+            let cn = (n - off).min(chunk);
+            for i in off..off + cn {
+                if mono {
+                    let s = chans[0][i];
+                    self.push(s, s);
+                } else {
+                    self.push(chans[0][i], chans[1][i]);
+                }
+            }
+            for i in off..off + cn {
+                self.out_phase += self.out_step;
+                while self.out_phase >= 1.0 {
+                    self.out_prev = self.out_cur;
+                    self.out_cur = self.engine_frame(dsp);
+                    self.out_phase -= 1.0;
+                }
+                let t = self.out_phase as f32;
+                let l = self.out_prev[0] + (self.out_cur[0] - self.out_prev[0]) * t;
+                let r = self.out_prev[1] + (self.out_cur[1] - self.out_prev[1]) * t;
+                if mono {
+                    chans[0][i] = 0.5 * (l + r);
+                } else {
+                    chans[0][i] = l;
+                    chans[1][i] = r;
+                }
+            }
+            off += cn;
         }
-        self.carry = tail;
-        self.carry_len = nk;
-        self.pos = p - k as f64;
     }
 }
 
@@ -440,15 +520,8 @@ pub struct Revaanp {
     rig: Arc<Mutex<revaanp_ui::Rig>>,
     editor_state: Arc<EguiState>,
     host_sr: f32,
-    /// Amostras de motor por amostra do host (ENGINE_SR/host_sr).
-    ratio: f64,
-    /// `true` quando o host já roda a 44100 (sem reamostragem).
-    passthrough: bool,
-    rs_in: [LinResampler; 2],
-    rs_out: [LinResampler; 2],
-    /// Scratch @taxa do motor, dimensionado em `initialize`.
-    eng_in: [Vec<f32>; 2],
-    eng_out: [Vec<f32>; 2],
+    /// Reamostragem host <-> motor (anel + fases). `enabled=false` a 44100.
+    io: RateIo,
     /// Paths para os quais o DSP já está atualizado.
     amp_key: String,
     ir_key: String,
@@ -466,12 +539,7 @@ impl Default for Revaanp {
             rig: Arc::new(Mutex::new(revaanp_ui::Rig::new())),
             editor_state: EguiState::from_size(1000, 700),
             host_sr: ENGINE_SR,
-            ratio: 1.0,
-            passthrough: true,
-            rs_in: [LinResampler::default(), LinResampler::default()],
-            rs_out: [LinResampler::default(), LinResampler::default()],
-            eng_in: [Vec::new(), Vec::new()],
-            eng_out: [Vec::new(), Vec::new()],
+            io: RateIo::default(),
             amp_key: String::new(),
             ir_key: String::new(),
             dsp_version: 0,
@@ -886,28 +954,9 @@ impl Plugin for Revaanp {
             return false;
         }
         self.host_sr = sr;
-        self.ratio = ENGINE_SR as f64 / sr as f64;
-        self.passthrough = (sr - ENGINE_SR).abs() < 0.5;
-        // Scratch dimensionado para o maior bloco do host (+folga p/ o M com
-        // teto). `resize` aqui; em `process` não há alocação em regime.
+        // Anel + fases dimensionados aqui; em `process` não há alocação.
         let max_n = buffer_config.max_buffer_size.max(1) as usize;
-        let m_max = if self.passthrough {
-            max_n
-        } else {
-            (max_n as f64 * self.ratio).ceil() as usize + 8
-        }
-        .max(8);
-        for v in self.eng_in.iter_mut().chain(self.eng_out.iter_mut()) {
-            v.resize(m_max, 0.0);
-        }
-        let step_in = 1.0 / self.ratio;
-        let step_out = self.ratio;
-        for r in self.rs_in.iter_mut() {
-            r.configure(step_in);
-        }
-        for r in self.rs_out.iter_mut() {
-            r.configure(step_out);
-        }
+        self.io.configure(sr as f64, max_n + 16);
         // O DSP de áudio filtra na taxa do MOTOR (nunca na do host).
         if let Ok(mut dsp) = self.dsp.lock() {
             dsp.set_sr(ENGINE_SR);
@@ -935,9 +984,7 @@ impl Plugin for Revaanp {
         if let Ok(mut dsp) = self.dsp.lock() {
             dsp.reset();
         }
-        for r in self.rs_in.iter_mut().chain(self.rs_out.iter_mut()) {
-            r.reset();
-        }
+        self.io.reset();
     }
 
     fn process(
@@ -977,7 +1024,8 @@ impl Plugin for Revaanp {
             }
         }
 
-        if self.passthrough {
+        if !self.io.enabled {
+            // Host já a 44100: caminho direto, sem cópia intermediária.
             let chans = buffer.as_slice();
             if chans.len() == 1 {
                 let ch = &mut chans[0];
@@ -996,54 +1044,10 @@ impl Plugin for Revaanp {
             return ProcessStatus::Normal;
         }
 
-        // Bloco @motor: M garante folga p/ a saída exata de N (a cauda com
-        // clamp só aparece em casos extremos; ver LinResampler).
-        if self.eng_in[0].is_empty() {
-            // `initialize` ainda não rodou; não há scratch dimensionado.
-            return ProcessStatus::Error("not initialized");
-        }
-        let cap = self.eng_in[0].len().max(8);
-        let m = ((n as f64 * self.ratio).ceil() as usize + 2)
-            .max(1)
-            .min(cap);
-        // Empresta scratch + resamplers sem alias (splits manuais).
-        let (eng_in_l, eng_in_r) = {
-            let (l, r) = self.eng_in.split_at_mut(1);
-            (&mut l[0], &mut r[0])
-        };
-        let (eng_out_l, eng_out_r) = {
-            let (l, r) = self.eng_out.split_at_mut(1);
-            (&mut l[0], &mut r[0])
-        };
-        let (rs_in_l, rs_in_r) = {
-            let (l, r) = self.rs_in.split_at_mut(1);
-            (&mut l[0], &mut r[0])
-        };
-        let (rs_out_l, rs_out_r) = {
-            let (l, r) = self.rs_out.split_at_mut(1);
-            (&mut l[0], &mut r[0])
-        };
-
+        // Reamostragem host<->motor (44100) por streaming: uma única linha de
+        // tempo, sem pressuposto de alinhamento por bloco (ver `RateIo`).
         let chans = buffer.as_slice();
-        if chans.len() == 1 {
-            rs_in_l.process(chans[0], &mut eng_in_l[..m]);
-            for j in 0..m {
-                eng_out_l[j] = dsp.process(eng_in_l[j], eng_in_l[j], ENGINE_SR).0;
-            }
-            rs_out_l.process(&eng_out_l[..m], chans[0]);
-        } else {
-            let (left, right) = chans.split_at_mut(1);
-            rs_in_l.process(left[0], &mut eng_in_l[..m]);
-            rs_in_r.process(right[0], &mut eng_in_r[..m]);
-            for j in 0..m {
-                let (a, b) = dsp.process(eng_in_l[j], eng_in_r[j], ENGINE_SR);
-                eng_out_l[j] = a;
-                eng_out_r[j] = b;
-            }
-            rs_out_l.process(&eng_out_l[..m], left[0]);
-            rs_out_r.process(&eng_out_r[..m], right[0]);
-            // Canais extras (se o host insistir): deixa intocados.
-        }
+        self.io.process(&mut dsp, chans);
         ProcessStatus::Normal
     }
 
@@ -1241,6 +1245,116 @@ fn pull_to_current(p: &RevaanpParams, cur: &mut Preset) {
     cur.reverb.decay = p.reverb_decay.value();
     cur.reverb.lowcut = p.reverb_lowcut.value();
     cur.reverb.highcut = p.reverb_highcut.value();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Melhor correlação normalizada de `out` contra `signal` (mesmo tamanho),
+    /// varrendo lags — mede se a forma de onda saiu intacta (não só o nível).
+    fn best_corr(out: &[f32], signal: &[f32], max_lag: usize) -> (f32, usize) {
+        let n = out.len().min(signal.len());
+        let mut best = (f32::MIN, 0usize);
+        for lag in 0..=max_lag {
+            let m = n - lag;
+            let (mut sa, mut sb, mut sab) = (0.0f64, 0.0f64, 0.0f64);
+            for i in 0..m {
+                let a = out[i] as f64;
+                let b = signal[i + lag] as f64;
+                sa += a * a;
+                sb += b * b;
+                sab += a * b;
+            }
+            let c = (sab / (sa.sqrt() * sb.sqrt()).max(1e-30)) as f32;
+            if c > best.0 {
+                best = (c, lag);
+            }
+        }
+        best
+    }
+
+    /// Roda `RateIo` + `Chain` (sem host) com um seno de 220 Hz amostrado na
+    /// taxa do host. Blocos variam de tamanho (`blocks` circular). Devolve
+    /// (melhor correlação com a entrada, rms de saída) ignorando o transiente.
+    ///
+    /// A correlação — não o nível — é o que pega o bug antigo: o `m =
+    /// ceil(n*ratio)+2` detonava a forma de onda (deriva por bloco) mesmo
+    /// mantendo o rms perto do esperado.
+    fn run_rate_io(host_sr: f64, blocks: &[usize], total: usize) -> (f32, f32) {
+        let mut io = RateIo::default();
+        io.configure(host_sr, 4096);
+        let mut chain = Chain::new();
+        chain.set_sr(ENGINE_SR);
+        let cap = blocks.iter().copied().max().unwrap_or(1).max(1);
+        let (mut l, mut r) = (vec![0.0f32; cap], vec![0.0f32; cap]);
+        let mut phase = 0.0f64;
+        let step = std::f64::consts::TAU * 220.0 / host_sr;
+        let (mut input_all, mut out_all) = (Vec::new(), Vec::new());
+        let mut produced = 0usize;
+        let mut bi = 0usize;
+        while produced < total {
+            let n = blocks[bi % blocks.len()].min(total - produced);
+            for i in 0..n {
+                let v = phase.sin() as f32 * 0.5;
+                phase += step;
+                l[i] = v;
+                r[i] = v;
+            }
+            input_all.extend_from_slice(&l[..n]);
+            {
+                let mut chans: [&mut [f32]; 2] = [&mut l[..n], &mut r[..n]];
+                io.process(&mut chain, &mut chans);
+            }
+            out_all.extend_from_slice(&l[..n]);
+            produced += n;
+            bi += 1;
+        }
+        assert_eq!(io.dropped, 0, "anel de entrada transbordou");
+        let start = total / 10;
+        let (corr, _) = best_corr(&out_all[start..], &input_all[start..], 32);
+        let rms = (out_all[start..].iter().map(|x| x * x).sum::<f32>()
+            / out_all[start..].len() as f32)
+            .sqrt();
+        (corr, rms)
+    }
+
+    /// Onda intacta em qualquer taxa (antes dava ruído fora de 44.1 kHz) e com
+    /// blocos de tamanhos variados/pequenos.
+    #[test]
+    fn rate_io_preserva_onda_em_qualquer_taxa() {
+        let block_sets: [&[usize]; 4] =
+            [&[512], &[1, 2, 3, 7, 64, 1024], &[256, 896], &[8192]];
+        for &sr in &[44100.0f64, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0] {
+            for blocks in block_sets {
+                let (corr, rms) = run_rate_io(sr, blocks, 44100);
+                println!("sr={sr} blocks={blocks:?} corr={corr:.4} rms={rms:.4}");
+                assert!(
+                    rms_ok(rms),
+                    "nível fora do esperado em sr={sr} ({blocks:?}): rms={rms}"
+                );
+                assert!(
+                    corr > 0.98,
+                    "forma de onda corrompida em sr={sr} ({blocks:?}): corr={corr}"
+                );
+            }
+        }
+    }
+
+    fn rms_ok(rms: f32) -> bool {
+        (0.2..0.6).contains(&rms)
+    }
+
+    #[test]
+    fn rate_io_so_liga_fora_de_44100() {
+        let mut io = RateIo::default();
+        io.configure(44100.0, 1024);
+        assert!(!io.enabled);
+        io.configure(48000.0, 1024);
+        assert!(io.enabled);
+        io.configure(44100.0, 1024);
+        assert!(!io.enabled);
+    }
 }
 
 impl ClapPlugin for Revaanp {

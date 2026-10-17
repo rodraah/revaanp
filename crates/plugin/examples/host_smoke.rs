@@ -1,6 +1,75 @@
 //! Smoke test: carrega o bundle VST3 num host real, renderiza offline e valida.
+//!
+//! Além do render a 44100 Hz, varre outras taxas (o motor é fixo em 44100 e o
+//! plugin reamostra) e um bloco **maior** que o declarado pelo host — regressão
+//! do ruído fora de 44.1 kHz.
 use vst3_host::audio::SignalSource;
-use vst3_host::simple;
+use vst3_host::{simple, AudioBuffers, InputSource, Plugin};
+
+const FREQ: f64 = 220.0;
+const AMP: f32 = 0.5;
+
+/// Renderiza `secs` segundos alimentando um seno (bloco de `block` amostras)
+/// e devolve o canal 0.
+fn render(plugin: &mut Plugin, secs: f64, block: usize, source: &mut SignalSource) -> Vec<f32> {
+    plugin.start_processing().expect("start_processing");
+    let sr = plugin.sample_rate();
+    let in_ch = plugin.info().audio_inputs.max(1) as usize;
+    let out_ch = plugin.output_channel_count().max(1);
+    let total = (secs * sr) as usize;
+    let mut out = Vec::with_capacity(total);
+    while out.len() < total {
+        let frames = block.min(total - out.len());
+        let mut buf = AudioBuffers::new(in_ch, out_ch, frames, sr);
+        source.fill(&mut buf.inputs, frames, sr);
+        plugin.process_audio(&mut buf).expect("process_audio");
+        out.extend_from_slice(&buf.outputs[0][..frames]);
+    }
+    plugin.stop_processing().expect("stop_processing");
+    out
+}
+
+/// (rms_total, rms_sinal_220Hz, thd+n) ignorando o primeiro décimo de segundo.
+/// O ajuste seno/cosseno separa o tom de qualquer ruído/distorção adicionada.
+fn analyze(out: &[f32], sr: f64) -> (f32, f32, f32) {
+    let skip = ((0.1 * sr) as usize).min(out.len());
+    let y = &out[skip..];
+    let n = y.len() as f64;
+    let w = std::f64::consts::TAU * FREQ / sr;
+    let (mut sa, mut sb, mut s2) = (0.0f64, 0.0f64, 0.0f64);
+    for (i, &v) in y.iter().enumerate() {
+        let t = i as f64 * w;
+        sa += v as f64 * t.sin();
+        sb += v as f64 * t.cos();
+        s2 += (v as f64) * (v as f64);
+    }
+    let a = 2.0 * sa / n;
+    let b = 2.0 * sb / n;
+    let sig = 0.5 * (a * a + b * b);
+    let tot = s2 / n;
+    let noise = (tot - sig).max(0.0);
+    (
+        tot.sqrt() as f32,
+        sig.sqrt() as f32,
+        (noise / sig.max(1e-20)).sqrt() as f32,
+    )
+}
+
+fn probe(label: &str, bundle: &str, sr: f64, declared: usize, block: usize, secs: f64) -> f32 {
+    let mut plugin = simple::load_plugin_with_settings(bundle, sr, declared)
+        .unwrap_or_else(|e| panic!("{label}: load_plugin_with_settings: {e}"));
+    let mut source = SignalSource::sine(FREQ as f32, AMP);
+    let out = render(&mut plugin, secs, block, &mut source);
+    let finite = out.iter().all(|x| x.is_finite());
+    let (rms, sig, thdn) = analyze(&out, sr);
+    println!(
+        "{label:<34} sr={sr:>7.0} declarado={declared:>5} bloco={block:>5} rms={rms:.4} sinal={sig:.4} thd+n={:.1}% finito={finite}",
+        thdn * 100.0
+    );
+    assert!(finite, "{label}: saída com NaN/inf");
+    assert!(sig > 1e-3, "{label}: tom ausente (motor não processou?)");
+    thdn
+}
 
 fn main() {
     let bundle = std::env::args()
@@ -8,27 +77,30 @@ fn main() {
         .expect("uso: host_smoke <bundle.vst3>");
     let info = simple::get_plugin_info(&bundle).expect("get_plugin_info");
     println!("plugin: {} | vendor: {}", info.name, info.vendor);
-    // render offline de 2s com senoide 220 Hz como entrada do efeito.
-    let mut plugin = simple::load_plugin_with_settings(&bundle, 44100.0, 512)
-        .expect("load_plugin_with_settings");
-    let mut source = SignalSource::sine(220.0, 0.5);
-    let wav = std::env::temp_dir().join("revaanp-host-smoke.wav");
-    simple::render_to_wav_with_input(&mut plugin, 2.0, &[], &mut source, &wav).expect("render");
-    let (samples, sr) = vst3_host::read_wav(&wav).expect("read rendered wav");
-    let flat: Vec<f32> = samples.iter().flatten().copied().collect();
-    let peak = flat.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-    let rms = (flat.iter().map(|x| x * x).sum::<f32>() / flat.len().max(1) as f32).sqrt();
-    let finite = flat.iter().all(|x| x.is_finite());
+
+    // 1) Taxas variadas com o bloco declarado = usado (caso normal do host).
+    let mut pior = 0.0f32;
+    for &sr in &[44100.0, 48000.0, 88200.0, 96000.0, 192000.0] {
+        pior = pior.max(probe("taxa", &bundle, sr, 512, 512, 1.0));
+    }
+
+    // 2) Bloco maior que o declarado (o host pode exceder o anunciado): com o
+    //    motor reamostrado o scratch precisa acompanhar.
+    let mut pior_grande = 0.0f32;
+    for &(declared, block) in &[(64usize, 1024usize), (1, 512), (512, 2048)] {
+        pior_grande = pior_grande.max(probe("bloco grande", &bundle, 48000.0, declared, block, 1.0));
+    }
+
     println!(
-        "sr={} amostras={} rms={:.4} pico={:.4} finito={}",
-        sr,
-        flat.len(),
-        rms,
-        peak,
-        finite
+        "pior thd+n: taxa={:.1}% bloco-grande={:.1}%",
+        pior * 100.0,
+        pior_grande * 100.0
     );
-    assert!(finite, "saída com NaN/inf!");
-    assert!(rms > 1e-4, "saída silenciosa demais — motor não processou?");
-    let _ = std::fs::remove_file(wav);
+    assert!(pior < 0.05, "ruído em alguma taxa: thd+n={:.1}%", pior * 100.0);
+    assert!(
+        pior_grande < 0.05,
+        "ruído com bloco maior que o declarado: thd+n={:.1}%",
+        pior_grande * 100.0
+    );
     println!("SMOKE OK");
 }
