@@ -51,6 +51,10 @@ impl Default for CabParams {
 pub struct Lane {
     pub amp: Option<Model>,
     pub amp_on: bool,
+    /// Ganho de entrada do módulo amp (dB), antes do modelo amX.
+    pub amp_gain_db: f32,
+    /// Volume de saída do módulo amp (dB), depois da EQ.
+    pub amp_level_db: f32,
     pub eq: SemiEq,
     pub ir: Ir,
     pub ir_level: f32,
@@ -69,6 +73,8 @@ impl Lane {
         Self {
             amp: None,
             amp_on: true,
+            amp_gain_db: 0.0,
+            amp_level_db: 0.0,
             eq: SemiEq::default(),
             ir: Ir::default(),
             ir_level: 1.0,
@@ -114,12 +120,15 @@ impl Lane {
         let mut y = x * 10.0f32.powf(u.input_db / 20.0);
         self.gate.threshold_db = u.gate_thr;
         y = self.gate.process(y);
+        // Ganho do amp antes do modelo (drive) e nível depois da EQ.
+        y *= 10.0f32.powf(self.amp_gain_db / 20.0);
         if self.amp_on {
             if let Some(a) = self.amp.as_mut() {
                 y = a.process(y);
             }
         }
         y = self.eq.process(y);
+        y *= 10.0f32.powf(self.amp_level_db / 20.0);
         if cab.on {
             y = self.ir.process(y);
             if cab.highcut < 20000.0 {

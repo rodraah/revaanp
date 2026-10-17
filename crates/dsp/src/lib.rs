@@ -81,4 +81,62 @@ mod tests {
             assert!(l.is_finite() && r.is_finite());
         }
     }
+
+    #[test]
+    fn amp_gain_and_level_db() {
+        // Cab desligado ⇒ sem IR/room; ganho e nível do amp escalam o sinal.
+        let mut c = Chain::new();
+        c.cab.on = false;
+        c.lanes[0].amp_on = false;
+        // +6 dB antes, -6 dB depois: ganho líquido unitário.
+        c.lanes[0].amp_gain_db = 6.0;
+        c.lanes[0].amp_level_db = -6.0;
+        let (l, _) = c.process(0.05, 0.05, 44100.0);
+        assert!((l - 0.05f32.tanh()).abs() < 1e-4, "l={l}");
+        // +20 dB: ~10× na entrada.
+        c.lanes[0].amp_gain_db = 20.0;
+        c.lanes[0].amp_level_db = 0.0;
+        let (l, _) = c.process(0.005, 0.005, 44100.0);
+        assert!((l - 0.05f32.tanh()).abs() < 1e-3, "l={l}");
+    }
+
+    #[test]
+    fn ir_convolution_matches_naive() {
+        let taps: Vec<f32> = (0..37).map(|i| ((i as f32) * 0.7).sin() * 0.3).collect();
+        let n = taps.len();
+        let mut ir = Ir::default();
+        ir.set(&taps);
+        // Referência: FIR circular ingênuo, ao longo de vários envolvimentos.
+        let mut state = vec![0.0f32; n];
+        let mut pos = 0;
+        for i in 0..500 {
+            let x = ((i as f32) * 0.13).sin() * 0.5;
+            let y = ir.process(x);
+            state[pos] = x;
+            let mut expect = 0.0f32;
+            let mut p = pos;
+            for t in &taps {
+                expect += t * state[p];
+                p = if p > 0 { p - 1 } else { n - 1 };
+            }
+            assert!(
+                (y - expect).abs() < 1e-4,
+                "i={i} y={y} esperado={expect}"
+            );
+            pos = (pos + 1) % n;
+        }
+    }
+
+    #[test]
+    fn ir_impulse_response() {
+        let mut ir = Ir::default();
+        ir.set(&[0.5, 0.25, 0.125]);
+        assert_eq!(ir.process(1.0), 0.5);
+        assert_eq!(ir.process(0.0), 0.25);
+        assert_eq!(ir.process(0.0), 0.125);
+        assert_eq!(ir.process(0.0), 0.0);
+        // Vazio = bypass.
+        ir.set(&[]);
+        assert_eq!(ir.process(0.3), 0.3);
+    }
 }

@@ -7,19 +7,22 @@
 //! independentes por direção (entrada e saída).
 //!
 //! Entrada e saída são streams cpal separados (podem ser devices diferentes).
-//! O callback de entrada empurra quadros p/ uma FIFO; o de saída consome a
-//! FIFO, reamostra p/ 44100, processa o [`Chain`] quadro a quadro e reamostra
-//! p/ a taxa do dispositivo. Nada é alocado no caminho quente: FIFO e estados
-//! são pré-alocados; os callbacks usam `try_lock` (em contenção, a entrada
-//! descarta o período e a saída emite silêncio).
+//! O callback de entrada empurra quadros p/ um anel SPSC sem locks; o de saída
+//! consome o anel, aplica os comandos pendentes da UI, reamostra p/ 44100,
+//! processa o [`Chain`] quadro a quadro e reamostra p/ a taxa do dispositivo.
+//! O caminho de áudio nunca bloqueia: o anel e os estados são pré-alocados e a
+//! UI fala com o motor por uma [`CmdQueue`] consumida no início de cada bloco
+//! (se a fila estiver em uso naquele instante, os comandos ficam p/ o bloco
+//! seguinte — não existe mais descarte de áudio por contenção de lock).
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, DeviceId, FromSample, HostId, Sample, SampleFormat, SizedSample, Stream,
     StreamConfig,
 };
-use revaanp_dsp::{Chain, ENGINE_SR};
-use std::sync::atomic::{AtomicU64, Ordering};
+use revaanp_dsp::{Chain, Lane, Model, RoomMode, RoomSize, ENGINE_SR};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Taxa nativa do motor, em Hz.
@@ -193,31 +196,285 @@ pub fn default_rate_idx(rates: &[u32], default_rate: u32) -> usize {
 
 // ---------------- estado compartilhado ----------------
 
-/// Contadores e motor compartilhados entre UI e callbacks.
+/// Contadores/erros compartilhados entre UI e callbacks.
 pub struct Shared {
-    pub state: Mutex<EngineState>,
     /// Quadros do motor processados (44100/s enquanto a saída roda). Relógio
     /// monotônico p/ tap-tempo.
     pub clock: AtomicU64,
-    /// Quadros de entrada descartados (FIFO cheia).
+    /// Quadros de entrada descartados (anel cheio).
     pub in_dropped: AtomicU64,
     /// Quadros do motor gerados sem dados novos na entrada.
     pub in_held: AtomicU64,
-    /// Períodos de saída com `try_lock` falho (silêncio emitido).
-    pub out_glitch: AtomicU64,
-    /// Períodos de entrada com `try_lock` falho (período descartado).
-    pub in_glitch: AtomicU64,
+    /// Primeiro erro de stream desde a última leitura da UI. Disputado só pelo
+    /// callback de erro (raro, `try_lock`) e pela UI (leitura esporádica).
+    pub stream_error: Mutex<Option<String>>,
 }
 
-/// Motor + FIFOs + estados de reamostragem. Pré-alocado em [`EngineState::new`].
-pub struct EngineState {
-    pub chain: Chain,
-    // FIFO de entrada em taxa do dispositivo (quadros estéreo intercalados).
-    fifo: Vec<f32>,
-    fifo_cap: usize,
-    fifo_r: usize,
-    fifo_w: usize,
-    fifo_len: usize,
+/// Anel SPSC de quadros estéreo na taxa do dispositivo. Produtor: callback de
+/// entrada; consumidor: callback de saída. Capacidade em potência de 2,
+/// cheio => descarta o quadro novo (contabilizado em `in_dropped`).
+struct FrameRing {
+    /// Quadro empacotado: `l.to_bits() as u64 | (r.to_bits() as u64) << 32`.
+    buf: Box<[AtomicU64]>,
+    /// `capacidade - 1` (p/ indexar) e limite de cheio.
+    mask: usize,
+    /// Posição do consumidor (saída), publicada com Release.
+    head: AtomicUsize,
+    /// Posição do produtor (entrada), publicada com Release.
+    tail: AtomicUsize,
+}
+
+impl FrameRing {
+    fn with_capacity(frames: usize) -> Self {
+        let cap = frames.max(64).next_power_of_two();
+        let buf = (0..cap)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            buf,
+            mask: cap - 1,
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Produtor (entrada): escreve um quadro. `false` = anel cheio.
+    fn push(&self, l: f32, r: f32) -> bool {
+        let t = self.tail.load(Ordering::Relaxed);
+        let h = self.head.load(Ordering::Acquire);
+        // Mantém 1 slot livre: len >= cap-1 => cheio (evita alias com o head).
+        if t.wrapping_sub(h) >= self.mask {
+            return false;
+        }
+        let v = l.to_bits() as u64 | ((r.to_bits() as u64) << 32);
+        self.buf[t & self.mask].store(v, Ordering::Relaxed);
+        self.tail.store(t.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Consumidor (saída): próximo quadro, se houver.
+    fn pop(&self) -> Option<(f32, f32)> {
+        let h = self.head.load(Ordering::Relaxed);
+        let t = self.tail.load(Ordering::Acquire);
+        if h == t {
+            return None;
+        }
+        let v = self.buf[h & self.mask].load(Ordering::Relaxed);
+        self.head.store(h.wrapping_add(1), Ordering::Release);
+        Some((f32::from_bits(v as u32), f32::from_bits((v >> 32) as u32)))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.load(Ordering::Relaxed) == self.tail.load(Ordering::Relaxed)
+    }
+}
+
+/// Parâmetros por via (espelho escalar de [`revaanp_dsp::Lane`]).
+#[derive(Debug, Clone, Copy)]
+pub struct LaneParams {
+    pub amp_on: bool,
+    pub amp_gain_db: f32,
+    pub amp_level_db: f32,
+    pub eq_low_freq: f32,
+    pub eq_low_gain: f32,
+    pub eq_mid_freq: f32,
+    pub eq_mid_gain: f32,
+    pub eq_mid_q: f32,
+    pub eq_high_freq: f32,
+    pub eq_high_gain: f32,
+    pub ir_level: f32,
+    pub room_send: f32,
+    pub room_size: RoomSize,
+    pub delay_on: bool,
+    pub delay_sync: bool,
+    pub delay_pingpong: bool,
+    pub delay_time_ms: f32,
+    pub delay_beats: f32,
+    pub delay_feedback: f32,
+    pub delay_mix: f32,
+    pub delay_tone: f32,
+    pub reverb_mode: RoomMode,
+    pub reverb_on: bool,
+    pub reverb_mix: f32,
+    pub reverb_predelay_ms: f32,
+    pub reverb_decay: f32,
+    pub reverb_lowcut: f32,
+    pub reverb_highcut: f32,
+    pub gate_thr: f32,
+}
+
+/// Snapshot completo dos parâmetros (scalars; `Copy`, sem alocação).
+#[derive(Debug, Clone, Copy)]
+pub struct Params {
+    pub input_db: f32,
+    pub output_db: f32,
+    pub gate_thr: f32,
+    pub stereo: bool,
+    pub cab_on: bool,
+    pub cab_level_db: f32,
+    pub cab_lowcut: f32,
+    pub cab_highcut: f32,
+    pub room_send: f32,
+    pub room_size: RoomSize,
+    pub lanes: [LaneParams; 2],
+}
+
+impl Params {
+    /// Extrai o snapshot do `Chain`-espelho do `Rig` (mantido em dia por
+    /// `Rig::sync_dsp` a cada frame).
+    pub fn from_chain(c: &Chain) -> Self {
+        fn lane(l: &Lane) -> LaneParams {
+            LaneParams {
+                amp_on: l.amp_on,
+                amp_gain_db: l.amp_gain_db,
+                amp_level_db: l.amp_level_db,
+                eq_low_freq: l.eq.low_freq,
+                eq_low_gain: l.eq.low_gain,
+                eq_mid_freq: l.eq.mid_freq,
+                eq_mid_gain: l.eq.mid_gain,
+                eq_mid_q: l.eq.mid_q,
+                eq_high_freq: l.eq.high_freq,
+                eq_high_gain: l.eq.high_gain,
+                ir_level: l.ir_level,
+                room_send: l.room.send,
+                room_size: l.room.size,
+                delay_on: l.delay.on,
+                delay_sync: l.delay.sync,
+                delay_pingpong: l.delay.pingpong,
+                delay_time_ms: l.delay.time_ms,
+                delay_beats: l.delay.beats,
+                delay_feedback: l.delay.feedback,
+                delay_mix: l.delay.mix,
+                delay_tone: l.delay.tone,
+                reverb_mode: l.reverb.mode,
+                reverb_on: l.reverb.on,
+                reverb_mix: l.reverb.mix,
+                reverb_predelay_ms: l.reverb.predelay_ms,
+                reverb_decay: l.reverb.decay,
+                reverb_lowcut: l.reverb.lowcut,
+                reverb_highcut: l.reverb.highcut,
+                gate_thr: l.gate.threshold_db,
+            }
+        }
+        Self {
+            input_db: c.util.input_db,
+            output_db: c.util.output_db,
+            gate_thr: c.util.gate_thr,
+            stereo: c.util.stereo,
+            cab_on: c.cab.on,
+            cab_level_db: c.cab.level_db,
+            cab_lowcut: c.cab.lowcut,
+            cab_highcut: c.cab.highcut,
+            room_send: c.cab.room_send,
+            room_size: c.cab.room_size,
+            lanes: [lane(&c.lanes[0]), lane(&c.lanes[1])],
+        }
+    }
+}
+
+/// Comandos UI → motor (aplicados no início do bloco de saída).
+pub enum Cmd {
+    /// Snapshot dos parâmetros (scalars).
+    Params(Params),
+    /// Modelos amX por via (já clonados fora da thread de áudio).
+    Amp(Box<[Option<Model>; 2]>),
+    /// Taps de IR @44100 compartilhados pelas vias (máx. 16384).
+    Ir(Vec<f32>),
+    /// Dois toques de tap-tempo (quadros do relógio do motor).
+    Tap { prev: u64, now: u64 },
+    /// Tom de 440 Hz por ~1 s.
+    Beep,
+}
+
+/// Fila de comandos UI→motor. A UI pode esperar no `push` (barato); o motor
+/// consome com `try_lock` e nunca espera — se a fila estiver em uso, os
+/// comandos são aplicados no bloco seguinte.
+pub struct CmdQueue {
+    q: Mutex<VecDeque<Cmd>>,
+}
+
+impl CmdQueue {
+    fn new() -> Self {
+        Self {
+            q: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Enfileira um comando (descarta o mais antigo se a fila crescer demais).
+    pub fn push(&self, c: Cmd) {
+        if let Ok(mut q) = self.q.lock() {
+            if q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back(c);
+        }
+    }
+
+    /// Motor: tira a fila inteira p/ aplicar; `None` se a UI está empurrando.
+    fn take(&self) -> Option<VecDeque<Cmd>> {
+        self.q.try_lock().ok().map(|mut q| std::mem::take(&mut *q))
+    }
+}
+
+/// Aplica o snapshot no Chain do motor (espelho de `Rig::sync_dsp`, que é
+/// aplicado no `Rig` pela UI; reexecuta o que depende de coeficientes).
+fn apply_params(dst: &mut Chain, p: &Params) {
+    dst.util.input_db = p.input_db;
+    dst.util.output_db = p.output_db;
+    dst.util.gate_thr = p.gate_thr;
+    dst.util.stereo = p.stereo;
+    dst.cab.on = p.cab_on;
+    dst.cab.level_db = p.cab_level_db;
+    dst.cab.lowcut = p.cab_lowcut;
+    dst.cab.highcut = p.cab_highcut;
+    dst.cab.room_send = p.room_send;
+    dst.cab.room_size = p.room_size;
+    for (d, s) in dst.lanes.iter_mut().zip(p.lanes.iter()) {
+        d.amp_on = s.amp_on;
+        d.amp_gain_db = s.amp_gain_db;
+        d.amp_level_db = s.amp_level_db;
+        d.eq.low_freq = s.eq_low_freq;
+        d.eq.low_gain = s.eq_low_gain;
+        d.eq.mid_freq = s.eq_mid_freq;
+        d.eq.mid_gain = s.eq_mid_gain;
+        d.eq.mid_q = s.eq_mid_q;
+        d.eq.high_freq = s.eq_high_freq;
+        d.eq.high_gain = s.eq_high_gain;
+        d.eq.update(ENGINE_SR);
+        d.ir_level = s.ir_level;
+        d.update_cab_filters(p.cab_lowcut, p.cab_highcut, ENGINE_SR);
+        d.room.send = s.room_send;
+        if d.room.size != s.room_size {
+            d.room.set_size(s.room_size);
+        }
+        d.delay.on = s.delay_on;
+        d.delay.sync = s.delay_sync;
+        d.delay.pingpong = s.delay_pingpong;
+        d.delay.time_ms = s.delay_time_ms;
+        d.delay.beats = s.delay_beats;
+        d.delay.feedback = s.delay_feedback;
+        d.delay.mix = s.delay_mix;
+        d.delay.set_tone(s.delay_tone);
+        if d.reverb.mode != s.reverb_mode {
+            d.reverb.mode = s.reverb_mode;
+            d.reverb.reset();
+        }
+        d.reverb.on = s.reverb_on;
+        d.reverb.mix = s.reverb_mix;
+        d.reverb.predelay_ms = s.reverb_predelay_ms;
+        d.reverb.decay = s.reverb_decay;
+        d.reverb.lowcut = s.reverb_lowcut;
+        d.reverb.highcut = s.reverb_highcut;
+        // Cortes da reverb dependem de biquads; recalcula como o Rig já faz.
+        d.reverb.update_filters();
+        d.gate.threshold_db = s.gate_thr;
+    }
+}
+
+/// Motor + estados de reamostragem. Vive exclusivamente no callback de saída.
+struct EngineState {
+    chain: Chain,
     last_l: f32,
     last_r: f32,
     // Reamostrador entrada (device -> motor).
@@ -235,25 +492,16 @@ pub struct EngineState {
     out_cur_l: f32,
     out_cur_r: f32,
     // Tom de teste: quadros do motor restantes + fase.
-    pub test_left: u64,
+    test_left: u64,
     test_phase: f64,
-    /// Primeiro erro de stream desde a última leitura da UI.
-    pub stream_error: Option<String>,
 }
 
 impl EngineState {
-    pub fn new(in_rate: u32, out_rate: u32) -> Self {
+    fn new(in_rate: u32, out_rate: u32) -> Self {
         let mut chain = Chain::new();
         chain.set_sr(ENGINE_SR);
-        // ~1 s de áudio de entrada; cheio => descarta o mais antigo.
-        let cap = (in_rate.max(8000) as usize).max(64);
         Self {
             chain,
-            fifo: vec![0.0; cap * 2],
-            fifo_cap: cap,
-            fifo_r: 0,
-            fifo_w: 0,
-            fifo_len: 0,
             last_l: 0.0,
             last_r: 0.0,
             in_step: in_rate as f64 / MOTOR_SR,
@@ -270,51 +518,54 @@ impl EngineState {
             out_cur_r: 0.0,
             test_left: 0,
             test_phase: 0.0,
-            stream_error: None,
         }
     }
 
-    /// Empurra um quadro (taxa do dispositivo). Retorna `true` se descartou o
-    /// mais antigo (FIFO cheia).
-    fn push_input(&mut self, l: f32, r: f32) -> bool {
-        let mut dropped = false;
-        if self.fifo_len == self.fifo_cap {
-            self.fifo_r = (self.fifo_r + 1) % self.fifo_cap;
-            self.fifo_len -= 1;
-            dropped = true;
+    fn apply_cmd(&mut self, c: Cmd) {
+        match c {
+            Cmd::Params(p) => apply_params(&mut self.chain, &p),
+            Cmd::Amp(mut models) => {
+                for (lane, m) in self.chain.lanes.iter_mut().zip(models.iter_mut()) {
+                    lane.amp = m.take();
+                }
+            }
+            Cmd::Ir(taps) => {
+                for lane in self.chain.lanes.iter_mut() {
+                    lane.ir.set(&taps);
+                }
+            }
+            Cmd::Tap { prev, now } => {
+                for lane in self.chain.lanes.iter_mut() {
+                    lane.delay.tap_tempo(prev);
+                    lane.delay.tap_tempo(now);
+                }
+            }
+            Cmd::Beep => {
+                self.test_left = MOTOR_SR as u64;
+                self.test_phase = 0.0;
+            }
         }
-        let p = self.fifo_w * 2;
-        self.fifo[p] = l;
-        self.fifo[p + 1] = r;
-        self.fifo_w = (self.fifo_w + 1) % self.fifo_cap;
-        self.fifo_len += 1;
-        dropped
-    }
-
-    /// Próximo quadro (taxa do dispositivo); vazia => repete o último.
-    fn pop_input(&mut self) -> (f32, f32) {
-        if self.fifo_len == 0 {
-            return (self.last_l, self.last_r);
-        }
-        let p = self.fifo_r * 2;
-        let v = (self.fifo[p], self.fifo[p + 1]);
-        self.fifo_r = (self.fifo_r + 1) % self.fifo_cap;
-        self.fifo_len -= 1;
-        self.last_l = v.0;
-        self.last_r = v.1;
-        v
     }
 
     /// Um quadro do motor (44100 Hz): reamostra a entrada, processa o Chain.
-    fn engine_frame(&mut self, shared: &Shared) -> (f32, f32) {
-        let dry = self.fifo_len == 0;
+    fn engine_frame(&mut self, ring: &FrameRing, shared: &Shared) -> (f32, f32) {
+        let dry = ring.is_empty();
         self.in_phase += self.in_step;
         while self.in_phase >= 1.0 {
             self.in_prev_l = self.in_cur_l;
             self.in_prev_r = self.in_cur_r;
-            let (l, r) = self.pop_input();
-            self.in_cur_l = l;
-            self.in_cur_r = r;
+            match ring.pop() {
+                Some((l, r)) => {
+                    self.in_cur_l = l;
+                    self.in_cur_r = r;
+                    self.last_l = l;
+                    self.last_r = r;
+                }
+                None => {
+                    self.in_cur_l = self.last_l;
+                    self.in_cur_r = self.last_r;
+                }
+            }
             self.in_phase -= 1.0;
         }
         if dry {
@@ -336,17 +587,13 @@ impl EngineState {
     }
 }
 
-// ---------------- callbacks (sem alocação no caminho quente) ----------------
+// ---------------- callbacks (sem lock nem alocação no caminho quente) ----------------
 
-fn run_input<T>(data: &[T], shared: &Arc<Shared>, channels: usize)
+fn run_input<T>(data: &[T], ring: &FrameRing, shared: &Shared, channels: usize)
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
-    let Ok(mut st) = shared.state.try_lock() else {
-        shared.in_glitch.fetch_add(1, Ordering::Relaxed);
-        return;
-    };
     let mut dropped = 0u64;
     for frame in data.chunks(channels.max(1)) {
         if frame.len() < channels {
@@ -358,7 +605,7 @@ where
         } else {
             l
         };
-        if st.push_input(l, r) {
+        if !ring.push(l, r) {
             dropped += 1;
         }
     }
@@ -367,24 +614,29 @@ where
     }
 }
 
-fn run_output<T>(data: &mut [T], shared: &Arc<Shared>, channels: usize)
-where
+fn run_output<T>(
+    data: &mut [T],
+    st: &mut EngineState,
+    ring: &FrameRing,
+    cmds: &CmdQueue,
+    shared: &Shared,
+    channels: usize,
+) where
     T: SizedSample + FromSample<f32>,
 {
-    let silence = || T::from_sample(0.0);
-    let Ok(mut st) = shared.state.try_lock() else {
-        shared.out_glitch.fetch_add(1, Ordering::Relaxed);
-        for s in data.iter_mut() {
-            *s = silence();
+    // Comandos pendentes da UI (aplicados antes de renderizar o bloco).
+    if let Some(mut pending) = cmds.take() {
+        while let Some(c) = pending.pop_front() {
+            st.apply_cmd(c);
         }
-        return;
-    };
+    }
+    let silence = || T::from_sample(0.0);
     for frame in data.chunks_mut(channels.max(1)) {
         st.out_phase += st.out_step;
         while st.out_phase >= 1.0 {
             st.out_prev_l = st.out_cur_l;
             st.out_prev_r = st.out_cur_r;
-            let (l, r) = st.engine_frame(shared);
+            let (l, r) = st.engine_frame(ring, shared);
             st.out_cur_l = l;
             st.out_cur_r = r;
             st.out_phase -= 1.0;
@@ -410,14 +662,14 @@ where
     }
 }
 
-/// Erro de stream: guarda mensagem p/ a UI ler (aloca só no erro, fora do
-/// caminho quente).
+/// Erro de stream: guarda mensagem p/ a UI ler (`try_lock`; se a UI estiver
+/// lendo, a mensagem se perde — erro é raro e informativo).
 fn err_fn(shared: &Arc<Shared>, label: &'static str) -> impl FnMut(cpal::Error) + Send + 'static {
     let shared = Arc::clone(shared);
     move |e: cpal::Error| {
-        if let Ok(mut st) = shared.state.try_lock() {
-            if st.stream_error.is_none() {
-                st.stream_error = Some(format!("{label}: {e}"));
+        if let Ok(mut slot) = shared.stream_error.try_lock() {
+            if slot.is_none() {
+                *slot = Some(format!("{label}: {e}"));
             }
         }
     }
@@ -439,12 +691,26 @@ pub struct EngineHandle {
     _in: Option<Stream>,
     _out: Stream,
     pub shared: Arc<Shared>,
+    /// Fila UI→motor (parâmetros, amp, IR, tap, beep).
+    pub cmds: Arc<CmdQueue>,
     pub in_label: String,
     pub out_label: String,
     pub in_rate: u32,
     pub out_rate: u32,
     /// Aviso não-fatal (ex.: entrada indisponível, saída segue com silêncio).
     pub in_warn: Option<String>,
+}
+
+impl EngineHandle {
+    /// Tom de 440 Hz por 1 s na saída (via comando p/ o motor).
+    pub fn beep(&self) {
+        self.cmds.push(Cmd::Beep);
+    }
+
+    /// Par de toques de tap-tempo (quadros do relógio do motor).
+    pub fn tap(&self, prev: u64, now: u64) {
+        self.cmds.push(Cmd::Tap { prev, now });
+    }
 }
 
 fn find_device(sel: &DeviceSel, input: bool) -> Result<cpal::Device, String> {
@@ -495,22 +761,31 @@ fn pick_channels(
     Err(format!("taxa de {rate} Hz não suportada pelo dispositivo"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_output(
     device: &cpal::Device,
     fmt: SampleFormat,
     cfg: StreamConfig,
     shared: &Arc<Shared>,
+    ring: &Arc<FrameRing>,
+    cmds: &Arc<CmdQueue>,
+    in_rate: u32,
+    out_rate: u32,
     channels: usize,
 ) -> Result<Stream, String> {
-    // Cada braço monomorfiza o callback p/ o tipo de amostra do device.
+    // Cada braço monomorfiza o callback p/ o tipo de amostra do device; o
+    // `EngineState` é movido p/ dentro do closure (dono exclusivo).
     macro_rules! arm {
         ($T:ty) => {{
             let sh = Arc::clone(shared);
-            let eh = Arc::clone(&sh);
+            let eh = Arc::clone(shared);
+            let ring = Arc::clone(ring);
+            let cmds = Arc::clone(cmds);
+            let mut st = EngineState::new(in_rate, out_rate);
             device
                 .build_output_stream::<$T, _, _>(
                     cfg.clone(),
-                    move |data, _| run_output::<$T>(data, &sh, channels),
+                    move |data, _| run_output::<$T>(data, &mut st, &ring, &cmds, &sh, channels),
                     err_fn(&eh, "saída"),
                     None,
                 )
@@ -539,16 +814,18 @@ fn build_input(
     fmt: SampleFormat,
     cfg: StreamConfig,
     shared: &Arc<Shared>,
+    ring: &Arc<FrameRing>,
     channels: usize,
 ) -> Result<Stream, String> {
     macro_rules! arm {
         ($T:ty) => {{
             let sh = Arc::clone(shared);
-            let eh = Arc::clone(&sh);
+            let eh = Arc::clone(shared);
+            let ring = Arc::clone(ring);
             device
                 .build_input_stream::<$T, _, _>(
                     cfg.clone(),
-                    move |data, _| run_input::<$T>(data, &sh, channels),
+                    move |data, _| run_input::<$T>(data, &ring, &sh, channels),
                     err_fn(&eh, "entrada"),
                     None,
                 )
@@ -598,15 +875,18 @@ pub fn connect(
         buffer_size: buf_cfg(buffer),
     };
     let shared = Arc::new(Shared {
-        state: Mutex::new(EngineState::new(in_rate, out_rate)),
         clock: AtomicU64::new(0),
         in_dropped: AtomicU64::new(0),
         in_held: AtomicU64::new(0),
-        out_glitch: AtomicU64::new(0),
-        in_glitch: AtomicU64::new(0),
+        stream_error: Mutex::new(None),
     });
-    let out_stream = build_output(&out_dev, out_fmt, out_cfg, &shared, out_ch)
-        .map_err(|e| format!("saída ({}): {e}", out_sel.display))?;
+    // ~1 s de áudio de entrada; cheio => descarta o quadro novo.
+    let ring = Arc::new(FrameRing::with_capacity(in_rate as usize));
+    let cmds = Arc::new(CmdQueue::new());
+    let out_stream = build_output(
+        &out_dev, out_fmt, out_cfg, &shared, &ring, &cmds, in_rate, out_rate, out_ch,
+    )
+    .map_err(|e| format!("saída ({}): {e}", out_sel.display))?;
 
     let mut in_warn = None;
     let mut in_stream = None;
@@ -617,7 +897,7 @@ pub fn connect(
                 sample_rate: in_rate,
                 buffer_size: buf_cfg(buffer),
             };
-            match build_input(&in_dev, in_fmt, in_cfg, &shared, in_ch) {
+            match build_input(&in_dev, in_fmt, in_cfg, &shared, &ring, in_ch) {
                 Ok(s) => match s.play() {
                     Ok(()) => in_stream = Some(s),
                     Err(e) => {
@@ -650,20 +930,13 @@ pub fn connect(
         _in: in_stream,
         _out: out_stream,
         shared,
+        cmds,
         in_label: in_sel.display.clone(),
         out_label: out_sel.display.clone(),
         in_rate,
         out_rate,
         in_warn,
     })
-}
-
-/// Liga o tom de teste no motor (440 Hz por 1 s na saída). Requer áudio ativo.
-pub fn beep_on_engine(shared: &Arc<Shared>) {
-    if let Ok(mut st) = shared.state.lock() {
-        st.test_left = MOTOR_SR as u64;
-        st.test_phase = 0.0;
-    }
 }
 
 // ---------------- tom de teste sem áudio ativo ----------------
@@ -798,18 +1071,16 @@ pub fn smoke_test(millis: u64) -> i32 {
                 println!("smoke: aviso: {w}");
             }
             // Tom de teste pelo motor p/ exercitar também a saída.
-            beep_on_engine(&h.shared);
+            h.beep();
             std::thread::sleep(std::time::Duration::from_millis(millis));
             let s = &h.shared;
             println!(
-                "smoke: clock={} quadros ({:.1} s) in_drop={} in_hold={} out_glitch={} in_glitch={} err={:?}",
+                "smoke: clock={} quadros ({:.1} s) in_drop={} in_hold={} err={:?}",
                 s.clock.load(Ordering::Relaxed),
                 s.clock.load(Ordering::Relaxed) as f64 / MOTOR_SR,
                 s.in_dropped.load(Ordering::Relaxed),
                 s.in_held.load(Ordering::Relaxed),
-                s.out_glitch.load(Ordering::Relaxed),
-                s.in_glitch.load(Ordering::Relaxed),
-                s.state.lock().ok().and_then(|st| st.stream_error.clone()),
+                s.stream_error.lock().ok().and_then(|e| e.clone()),
             );
             0
         }
@@ -851,5 +1122,63 @@ pub fn print_device_list() {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_fifo_ordem_e_cheio() {
+        let r = FrameRing::with_capacity(64);
+        assert!(r.is_empty());
+        // Mais quadros que a capacidade: os excedentes são descartados.
+        for i in 0..1000 {
+            r.push(i as f32, -(i as f32));
+        }
+        let mut expect = 0usize;
+        while let Some((l, rr)) = r.pop() {
+            assert_eq!(l, expect as f32);
+            assert_eq!(rr, -(expect as f32));
+            expect += 1;
+        }
+        // Capacidade útil = cap - 1 (1 slot de guarda).
+        assert_eq!(expect, 63);
+        assert!(r.is_empty());
+        // Depois de esvaziar, volta a aceitar.
+        assert!(r.push(7.0, 8.0));
+        assert_eq!(r.pop(), Some((7.0, 8.0)));
+        assert_eq!(r.pop(), None);
+    }
+
+    #[test]
+    fn ring_wrap_around() {
+        let r = FrameRing::with_capacity(64);
+        for round in 0..20 {
+            for i in 0..50 {
+                assert!(r.push(round as f32, i as f32));
+            }
+            for i in 0..50 {
+                assert_eq!(r.pop(), Some((round as f32, i as f32)));
+            }
+            assert!(r.is_empty());
+        }
+    }
+
+    #[test]
+    fn cmd_queue_roundtrip() {
+        let q = CmdQueue::new();
+        assert!(q.take().is_some());
+        q.push(Cmd::Tap { prev: 1, now: 2 });
+        let mut got = q.take().expect("fila disponível");
+        assert!(matches!(
+            got.pop_front(),
+            Some(Cmd::Tap { prev: 1, now: 2 })
+        ));
+        assert!(got.pop_front().is_none());
+        // Fila esvaziada pelo take anterior: continua utilizável.
+        q.push(Cmd::Beep);
+        assert!(q.take().is_some());
     }
 }

@@ -1,13 +1,14 @@
 //! App eframe do standalone: tela de config de áudio + tela principal (Rig).
 //!
 //! O [`Rig`] (revaanp-ui) é o dono dos parâmetros na thread de UI; o motor de
-//! áudio tem seu próprio [`Chain`] (atrás de `Mutex`) alimentado a cada frame
-//! por [`RevaanpApp::sync_audio`]. Cadeia quente nunca bloqueia: os callbacks
-//! usam `try_lock`.
+//! áudio tem seu próprio `Chain` dentro do callback de saída, alimentado por
+//! comandos ([`Cmd`]) enfileirados a cada frame por [`RevaanpApp::sync_audio`].
+//! O caminho de áudio nunca bloqueia; comandos pendentes ficam p/ o próximo
+//! bloco.
 
 use crate::audio::{
-    available_host_ids, beep_on_engine, beep_transient, connect, default_rate_idx, list_devices,
-    DeviceDesc, DeviceSel, EngineHandle, TestHandle,
+    available_host_ids, beep_transient, connect, default_rate_idx, list_devices, Cmd, DeviceDesc,
+    DeviceSel, EngineHandle, Params, TestHandle,
 };
 use cpal::HostId;
 use egui::{Color32, RichText};
@@ -221,7 +222,7 @@ impl RevaanpApp {
     fn do_test(&mut self) {
         self.cfg_error.clear();
         if let Some(e) = &self.engine {
-            beep_on_engine(&e.shared);
+            e.beep();
             self.cfg_info = "tom de 440 Hz por 1 s na saída".to_string();
         } else {
             let Some(out_d) = self.out_devices.get(self.out_sel) else {
@@ -247,97 +248,36 @@ impl RevaanpApp {
         }
     }
 
-    /// Tap-tempo no delay do motor, com o relógio monotônico de quadros.
-    /// [`revaanp_dsp::Delay::tap_tempo`] guarda o último instante num
-    /// `thread_local`; todas as chamadas partem daqui (thread de UI), e cada
-    /// via recebe o par (anterior, atual) p/ estimar o mesmo BPM.
+    /// Tap-tempo no delay do motor via comando. O motor aplica o par
+    /// (anterior, atual) em quadros do relógio monotônico e estima o BPM.
     fn do_tap(&mut self) {
         let Some(e) = &self.engine else {
             self.audio_note = "conecte o áudio primeiro".to_string();
             return;
         };
         let now = e.shared.clock.load(Ordering::Relaxed);
-        if let Ok(mut st) = e.shared.state.lock() {
-            for lane in st.chain.lanes.iter_mut() {
-                if let Some(p) = self.last_tap {
-                    lane.delay.tap_tempo(p);
-                }
-                lane.delay.tap_tempo(now);
-            }
-        }
+        let prev = self.last_tap.unwrap_or(now);
+        e.tap(prev, now);
         self.last_tap = Some(now);
         self.audio_note = "tap registrado".to_string();
     }
 
-    /// Espelha rig.dsp (já sincronizado pelo `show`) no Chain do motor.
-    /// Amp (Modelo) é clonado e IR é recarregado só quando o caminho muda.
+    /// Espelha o Rig no motor por comandos (aplicados no início do bloco de
+    /// saída). Parâmetros vão todo frame (scalars, sem alocação); amp e IR só
+    /// quando o caminho muda (clonagem/leitura de disco fora da thread de
+    /// áudio).
     fn sync_audio(&mut self) {
         let Some(e) = &self.engine else {
             return;
         };
-        let Ok(mut st) = e.shared.state.lock() else {
-            return;
-        };
-        let src = &self.rig.dsp;
-        let dst = &mut st.chain;
-        dst.util.input_db = src.util.input_db;
-        dst.util.output_db = src.util.output_db;
-        dst.util.gate_thr = src.util.gate_thr;
-        dst.util.stereo = src.util.stereo;
-        dst.cab.on = src.cab.on;
-        dst.cab.level_db = src.cab.level_db;
-        dst.cab.lowcut = src.cab.lowcut;
-        dst.cab.highcut = src.cab.highcut;
-        dst.cab.room_send = src.cab.room_send;
-        dst.cab.room_size = src.cab.room_size;
-        let sr = self.rig.sr;
-        for i in 0..2 {
-            let s = &src.lanes[i];
-            let d = &mut dst.lanes[i];
-            d.amp_on = s.amp_on;
-            d.eq.low_freq = s.eq.low_freq;
-            d.eq.low_gain = s.eq.low_gain;
-            d.eq.mid_freq = s.eq.mid_freq;
-            d.eq.mid_gain = s.eq.mid_gain;
-            d.eq.mid_q = s.eq.mid_q;
-            d.eq.high_freq = s.eq.high_freq;
-            d.eq.high_gain = s.eq.high_gain;
-            d.eq.update(sr);
-            d.ir_level = s.ir_level;
-            d.update_cab_filters(
-                self.rig.current.cab_lowcut,
-                self.rig.current.cab_highcut,
-                sr,
-            );
-            d.room.send = s.room.send;
-            if d.room.size != s.room.size {
-                d.room.set_size(s.room.size);
-            }
-            d.delay.on = s.delay.on;
-            d.delay.sync = s.delay.sync;
-            d.delay.pingpong = s.delay.pingpong;
-            d.delay.time_ms = s.delay.time_ms;
-            d.delay.beats = s.delay.beats;
-            d.delay.feedback = s.delay.feedback;
-            d.delay.mix = s.delay.mix;
-            d.delay.set_tone(s.delay.tone);
-            if d.reverb.mode != s.reverb.mode {
-                d.reverb.mode = s.reverb.mode;
-                d.reverb.reset();
-            }
-            d.reverb.on = s.reverb.on;
-            d.reverb.mix = s.reverb.mix;
-            d.reverb.predelay_ms = s.reverb.predelay_ms;
-            d.reverb.decay = s.reverb.decay;
-            d.reverb.lowcut = s.reverb.lowcut;
-            d.reverb.highcut = s.reverb.highcut;
-            d.gate.threshold_db = s.gate.threshold_db;
-        }
+        e.cmds.push(Cmd::Params(Params::from_chain(&self.rig.dsp)));
         if self.last_amp != self.rig.current.amp_path {
             self.last_amp = self.rig.current.amp_path.clone();
-            for i in 0..2 {
-                dst.lanes[i].amp = src.lanes[i].amp.clone();
-            }
+            let models = Box::new([
+                self.rig.dsp.lanes[0].amp.clone(),
+                self.rig.dsp.lanes[1].amp.clone(),
+            ]);
+            e.cmds.push(Cmd::Amp(models));
         }
         if self.last_ir != self.rig.current.ir_path {
             self.last_ir = self.rig.current.ir_path.clone();
@@ -347,9 +287,7 @@ impl RevaanpApp {
                         if taps.len() > 16384 {
                             taps.truncate(16384);
                         }
-                        for l in dst.lanes.iter_mut() {
-                            l.ir.set(&taps);
-                        }
+                        e.cmds.push(Cmd::Ir(taps));
                     }
                     Err(err) => {
                         self.audio_note = format!("IR: {err}");
@@ -364,8 +302,8 @@ impl RevaanpApp {
         let Some(e) = &self.engine else {
             return;
         };
-        if let Ok(mut st) = e.shared.state.lock() {
-            if let Some(err) = st.stream_error.take() {
+        if let Ok(mut slot) = e.shared.stream_error.try_lock() {
+            if let Some(err) = slot.take() {
                 self.audio_note = format!("erro de áudio — {err}");
             }
         }
@@ -509,7 +447,7 @@ impl RevaanpApp {
                     }
                     if ui.button("Testar (440 Hz)").clicked() {
                         if let Some(e) = &self.engine {
-                            beep_on_engine(&e.shared);
+                            e.beep();
                             self.audio_note = "tom de 440 Hz por 1 s na saída".to_string();
                         }
                     }
@@ -517,9 +455,7 @@ impl RevaanpApp {
                         let t = e.shared.clock.load(Ordering::Relaxed) as f64 / ENGINE_SR as f64;
                         let drop = e.shared.in_dropped.load(Ordering::Relaxed);
                         let hold = e.shared.in_held.load(Ordering::Relaxed);
-                        let og = e.shared.out_glitch.load(Ordering::Relaxed);
-                        let ig = e.shared.in_glitch.load(Ordering::Relaxed);
-                        ui.label(format!("t={t:.1}s · perdas in:{drop}/{hold} out:{og}/{ig}"));
+                        ui.label(format!("t={t:.1}s · perdas in:{drop}/{hold}"));
                     }
                 });
                 if !self.audio_note.is_empty() {

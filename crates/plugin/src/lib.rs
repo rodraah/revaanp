@@ -179,6 +179,11 @@ pub struct RevaanpParams {
     #[id = "room_size"]
     pub room_size: EnumParam<RoomSizeParam>,
 
+    #[id = "amp_gain_db"]
+    pub amp_gain_db: FloatParam,
+    #[id = "amp_level_db"]
+    pub amp_level_db: FloatParam,
+
     #[id = "low_freq"]
     pub low_freq: FloatParam,
     #[id = "low_gain"]
@@ -265,6 +270,8 @@ impl Default for RevaanpParams {
             cab_highcut: hz("Cab high-cut", 20000.0, 2000.0, 20000.0),
             room_send: ratio("Room send", 0.12, 1.0),
             room_size: EnumParam::new("Room size", RoomSizeParam::Small),
+            amp_gain_db: db("Amp gain", 0.0, -24.0, 24.0),
+            amp_level_db: db("Amp level", 0.0, -24.0, 12.0),
             low_freq: hz("Low freq", 100.0, 40.0, 500.0),
             low_gain: db("Low gain", 0.0, -15.0, 15.0),
             mid_freq: hz("Mid freq", 1000.0, 200.0, 5000.0),
@@ -398,6 +405,8 @@ struct BlockVals {
     cab_highcut: f32,
     room_send: f32,
     room_size: DspRoomSize,
+    amp_gain_db: f32,
+    amp_level_db: f32,
     low_freq: f32,
     low_gain: f32,
     mid_freq: f32,
@@ -539,6 +548,8 @@ fn sample_params(p: &RevaanpParams, block_len: u32) -> BlockVals {
         cab_highcut: p.cab_highcut.value(),
         room_send: p.room_send.smoothed.next_step(n),
         room_size: p.room_size.value().to_dsp(),
+        amp_gain_db: p.amp_gain_db.smoothed.next_step(n),
+        amp_level_db: p.amp_level_db.smoothed.next_step(n),
         low_freq: p.low_freq.value(),
         low_gain: p.low_gain.smoothed.next_step(n),
         mid_freq: p.mid_freq.value(),
@@ -580,6 +591,8 @@ fn apply_params_to_dsp(dsp: &mut Chain, s: &BlockVals) {
     dsp.cab.room_send = s.room_send;
     dsp.cab.room_size = s.room_size;
     for lane in dsp.lanes.iter_mut() {
+        lane.amp_gain_db = s.amp_gain_db;
+        lane.amp_level_db = s.amp_level_db;
         lane.eq.low_freq = s.low_freq;
         lane.eq.low_gain = s.low_gain;
         lane.eq.mid_freq = s.mid_freq;
@@ -1161,6 +1174,8 @@ fn push_to_params(p: &RevaanpParams, setter: &ParamSetter, cur: &Preset) {
     if p.room_size.value() != RoomSizeParam::from_preset(cur.room_size) {
         setter.set_parameter(&p.room_size, RoomSizeParam::from_preset(cur.room_size));
     }
+    f!(&p.amp_gain_db, cur.amp_gain_db);
+    f!(&p.amp_level_db, cur.amp_level_db);
     f!(&p.low_freq, cur.eq.low_freq);
     f!(&p.low_gain, cur.eq.low_gain);
     f!(&p.mid_freq, cur.eq.mid_freq);
@@ -1202,6 +1217,8 @@ fn pull_to_current(p: &RevaanpParams, cur: &mut Preset) {
     cur.cab_highcut = p.cab_highcut.value();
     cur.room_send = p.room_send.value();
     cur.room_size = p.room_size.value().to_preset();
+    cur.amp_gain_db = p.amp_gain_db.value();
+    cur.amp_level_db = p.amp_level_db.value();
     cur.eq.low_freq = p.low_freq.value();
     cur.eq.low_gain = p.low_gain.value();
     cur.eq.mid_freq = p.mid_freq.value();

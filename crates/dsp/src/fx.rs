@@ -183,48 +183,79 @@ impl SemiEq {
     }
 }
 
+/// Somatório de produto interno (desenrolado p/ pipelines/FMA).
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let n = a.len();
+    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut i = 0;
+    while i + 4 <= n {
+        s0 += a[i] * b[i];
+        s1 += a[i + 1] * b[i + 1];
+        s2 += a[i + 2] * b[i + 2];
+        s3 += a[i + 3] * b[i + 3];
+        i += 4;
+    }
+    let mut s = (s0 + s1) + (s2 + s3);
+    while i < n {
+        s += a[i] * b[i];
+        i += 1;
+    }
+    s
+}
+
 /// Convolver FIR direto (IRs curtos de gabinete).
+///
+/// Coeficientes guardados na ordem reversa + histórico em buffer duplo: cada
+/// amostra é escrita em `w` e `w + n`, então a janela das últimas `n` amostras
+/// fica contígua (`buf[w + 1 ..= w + n]`) e o produto interno roda num laço
+/// vetorizável, sem índice circular. A cada `n` amostras a metade superior é
+/// copiada p/ a inferior (custo amortizado de 1 cópia por amostra).
 #[derive(Debug, Clone, Default)]
 pub struct Ir {
-    h: Vec<f32>,
-    st: Vec<f32>,
-    pos: usize,
+    /// Taps em ordem reversa (`rh[k] = h[n-1-k]`), alinhados com a janela.
+    rh: Vec<f32>,
+    /// Histórico duplicado (2n).
+    buf: Vec<f32>,
+    /// Próximo índice de escrita em `0..n`.
+    w: usize,
 }
 
 impl Ir {
     pub fn set(&mut self, taps: &[f32]) {
-        self.h = taps.to_vec();
-        self.st = vec![0.0; taps.len().max(1)];
-        self.pos = 0;
+        self.rh = taps.iter().rev().copied().collect();
+        self.buf = vec![0.0; 2 * taps.len()];
+        self.w = 0;
     }
 
     pub fn len(&self) -> usize {
-        self.h.len()
+        self.rh.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.h.is_empty()
+        self.rh.is_empty()
     }
 
     pub fn reset(&mut self) {
-        for s in self.st.iter_mut() {
+        for s in self.buf.iter_mut() {
             *s = 0.0;
         }
-        self.pos = 0;
+        self.w = 0;
     }
 
     pub fn process(&mut self, x: f32) -> f32 {
-        if self.h.is_empty() {
+        let n = self.rh.len();
+        if n == 0 {
             return x;
         }
-        let n = self.h.len();
-        self.st[self.pos] = x;
-        self.pos = (self.pos + 1) % n;
-        let mut s = 0.0f32;
-        let mut p = self.pos;
-        for t in &self.h {
-            p = if p > 0 { p - 1 } else { n - 1 };
-            s += t * self.st[p];
+        self.buf[self.w] = x;
+        self.buf[self.w + n] = x;
+        let s = dot(&self.buf[self.w + 1..self.w + 1 + n], &self.rh);
+        self.w += 1;
+        if self.w == n {
+            self.buf.copy_within(n..2 * n, 0);
+            self.w = 0;
         }
         s
     }

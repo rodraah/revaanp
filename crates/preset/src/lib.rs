@@ -113,6 +113,10 @@ pub struct Preset {
     pub name: String,
     pub favorite: bool,
     pub amp_path: String,
+    #[serde(default)]
+    pub amp_gain_db: f32,
+    #[serde(default)]
+    pub amp_level_db: f32,
     pub eq: EqParams,
     pub cab_on: bool,
     pub ir_path: String,
@@ -136,6 +140,8 @@ impl Default for Preset {
             name: String::new(),
             favorite: false,
             amp_path: String::new(),
+            amp_gain_db: 0.0,
+            amp_level_db: 0.0,
             eq: EqParams::default(),
             cab_on: false,
             ir_path: String::new(),
@@ -163,6 +169,8 @@ impl Preset {
                 name: "Clean Direct".to_string(),
                 favorite: false,
                 amp_path: String::new(),
+                amp_gain_db: 0.0,
+                amp_level_db: 0.0,
                 eq: EqParams::default(),
                 cab_on: false,
                 ir_path: String::new(),
@@ -194,6 +202,8 @@ impl Preset {
                 name: "Crunch".to_string(),
                 favorite: false,
                 amp_path: String::new(),
+                amp_gain_db: 0.0,
+                amp_level_db: 0.0,
                 eq: EqParams {
                     low_freq: 120.0,
                     low_gain: 1.5,
@@ -233,6 +243,8 @@ impl Preset {
                 name: "Lead".to_string(),
                 favorite: false,
                 amp_path: String::new(),
+                amp_gain_db: 0.0,
+                amp_level_db: 0.0,
                 eq: EqParams {
                     low_freq: 120.0,
                     low_gain: 1.0,
@@ -425,6 +437,8 @@ mod tests {
             name: "Full/Test: preset *?".to_string(),
             favorite: true,
             amp_path: "/tmp/amp.amXData".to_string(),
+            amp_gain_db: 4.0,
+            amp_level_db: -1.5,
             eq: EqParams {
                 low_freq: 120.0,
                 low_gain: 2.5,

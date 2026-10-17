@@ -324,6 +324,8 @@ impl Rig {
         self.dsp.cab.room_send = p.room_send;
         self.dsp.cab.room_size = cv_room(p.room_size);
         for l in self.dsp.lanes.iter_mut() {
+            l.amp_gain_db = p.amp_gain_db;
+            l.amp_level_db = p.amp_level_db;
             l.eq.low_freq = p.eq.low_freq;
             l.eq.low_gain = p.eq.low_gain;
             l.eq.mid_freq = p.eq.mid_freq;
@@ -499,6 +501,7 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
     });
     let p = &mut r.current;
     ui.checkbox(&mut r.dsp.lanes[0].amp_on, "Amp ativo");
+    db_slider(ui, "Ganho", &mut p.amp_gain_db, -24.0, 24.0);
     ui.separator();
     ui.label("EQ semi-paramétrica");
     egui::Grid::new("eq").show(ui, |ui| {
@@ -516,6 +519,8 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
         ui.add(egui::Slider::new(&mut p.eq.high_gain, -15.0..=15.0).suffix(" dB"));
         ui.end_row();
     });
+    ui.separator();
+    db_slider(ui, "Nível de saída", &mut p.amp_level_db, -24.0, 12.0);
 }
 
 fn screen_cab(ui: &mut Ui, r: &mut Rig) {
