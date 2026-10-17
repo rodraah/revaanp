@@ -169,16 +169,7 @@ impl Rig {
                 return false;
             }
         };
-        let m = Model::load_amxdata(&bytes).or_else(|_| {
-            let g = if path.ends_with(".am3") {
-                Gen::Am3
-            } else if path.ends_with(".am4") {
-                Gen::Am4
-            } else {
-                Gen::Am2
-            };
-            Model::load_raw(&bytes, g)
-        });
+        let m = Model::load_amxdata(&bytes).or_else(|_| Model::load_raw(&bytes, guess_gen(path)));
         match m {
             Ok(mut model) => {
                 for _ in 0..1500 {
@@ -229,7 +220,7 @@ impl Rig {
     }
 
     fn refresh_amp_dir(&mut self, path: &str) {
-        self.amp_dir_files = sib_files(path, &["am2data", "am3data", "am4data", "am2", "am3"]);
+        self.amp_dir_files = sib_files(path, AMP_EXTS);
         self.amp_dir_pos = self
             .amp_dir_files
             .iter()
@@ -373,8 +364,56 @@ impl Rig {
     }
 }
 
+/// Extensões de amp aceitas. O filtro do seletor de arquivos (portal/GTK) casa
+/// de forma sensível a maiúsculas e os `.amXData` do usuário usam `D` maiúsculo
+/// (`Nome.am3Data`), por isso listamos as duas grafias.
+pub const AMP_EXTS: &[&str] = &[
+    "am2", "am3", "am4", "am5", "am2data", "am3data", "am4data", "am5data", "am2Data", "am3Data",
+    "am4Data", "am5Data",
+];
+
+/// Geração de um blob cru (sem header) pela extensão, ignorando caixa e o
+/// sufixo `Data` (ex.: `.am4Data` → Am4).
+fn guess_gen(path: &str) -> Gen {
+    let lower = path.to_ascii_lowercase();
+    let base = lower.strip_suffix("data").unwrap_or(&lower);
+    if base.ends_with("am3") {
+        Gen::Am3
+    } else if base.ends_with("am4") {
+        Gen::Am4
+    } else if base.ends_with("am5") {
+        Gen::Am5
+    } else {
+        Gen::Am2
+    }
+}
+
 fn short_name(p: &str) -> &str {
     p.rsplit('/').next().unwrap_or(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guess_gen_data_sufixo_e_caixa() {
+        assert!(matches!(guess_gen("X.am2Data"), Gen::Am2));
+        assert!(matches!(guess_gen("X.am3Data"), Gen::Am3));
+        assert!(matches!(guess_gen("X.AM3DATA"), Gen::Am3));
+        assert!(matches!(guess_gen("/a/b/X.am4data"), Gen::Am4));
+        assert!(matches!(guess_gen("X.am5Data"), Gen::Am5));
+        assert!(matches!(guess_gen("X.am3"), Gen::Am3));
+        assert!(matches!(guess_gen("X.am4"), Gen::Am4));
+        assert!(matches!(guess_gen("X.wav"), Gen::Am2));
+    }
+
+    #[test]
+    fn amp_exts_cobrem_as_duas_grafias() {
+        for e in ["am3data", "am3Data", "am4Data", "am2Data", "am5Data", "am3"] {
+            assert!(AMP_EXTS.contains(&e), "faltando extensão {e}");
+        }
+    }
 }
 
 fn sib_files(path: &str, exts: &[&str]) -> Vec<String> {
@@ -491,7 +530,7 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
         }
         if ui.button("Carregar…").clicked() {
             if let Some(p) = rfd::FileDialog::new()
-                .add_filter("amX", &["am2data", "am3data", "am4data", "am2", "am3"])
+                .add_filter("amX", AMP_EXTS)
                 .pick_file()
             {
                 r.push_undo();
