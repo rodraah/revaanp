@@ -422,7 +422,7 @@ impl RateIo {
         let t = self.in_phase as f32;
         let l = self.in_prev[0] + (self.in_cur[0] - self.in_prev[0]) * t;
         let r = self.in_prev[1] + (self.in_cur[1] - self.in_prev[1]) * t;
-        let (a, b) = dsp.process(l, r, ENGINE_SR);
+        let (a, b) = dsp.process(l, r);
         [a, b]
     }
 
@@ -675,27 +675,29 @@ fn apply_params_to_dsp(dsp: &mut Chain, s: &BlockVals) {
         if lane.room.size != s.room_size {
             lane.room.set_size(s.room_size);
         }
-        lane.delay.on = s.delay_on;
-        lane.delay.sync = s.delay_sync;
-        lane.delay.pingpong = s.delay_pingpong;
-        lane.delay.time_ms = s.delay_time_ms;
-        lane.delay.beats = s.delay_beats;
-        lane.delay.feedback = s.delay_feedback;
-        lane.delay.mix = s.delay_mix;
-        lane.delay.set_tone(s.delay_tone);
-        if lane.reverb.mode != s.reverb_mode {
-            lane.reverb.mode = s.reverb_mode;
-            lane.reverb.reset();
-        }
-        lane.reverb.on = s.reverb_on;
-        lane.reverb.mix = s.reverb_mix;
-        lane.reverb.predelay_ms = s.reverb_predelay;
-        lane.reverb.decay = s.reverb_decay;
-        lane.reverb.lowcut = s.reverb_lowcut;
-        lane.reverb.highcut = s.reverb_highcut;
-        lane.reverb.update_filters();
         lane.gate.threshold_db = s.gate_thr;
     }
+    // Ambiência: única e estéreo, fora das vias.
+    let amb = &mut dsp.amb;
+    amb.delay.on = s.delay_on;
+    amb.delay.sync = s.delay_sync;
+    amb.delay.pingpong = s.delay_pingpong;
+    amb.delay.time_ms = s.delay_time_ms;
+    amb.delay.beats = s.delay_beats;
+    amb.delay.feedback = s.delay_feedback;
+    amb.delay.mix = s.delay_mix;
+    amb.delay.set_tone(s.delay_tone);
+    if amb.reverb.mode != s.reverb_mode {
+        amb.reverb.mode = s.reverb_mode;
+        amb.reverb.reset();
+    }
+    amb.reverb.on = s.reverb_on;
+    amb.reverb.mix = s.reverb_mix;
+    amb.reverb.predelay_ms = s.reverb_predelay;
+    amb.reverb.decay = s.reverb_decay;
+    amb.reverb.lowcut = s.reverb_lowcut;
+    amb.reverb.highcut = s.reverb_highcut;
+    amb.reverb.update_filters();
 }
 
 impl Revaanp {
@@ -1018,9 +1020,7 @@ impl Plugin for Revaanp {
         }
         if vals.delay_sync {
             if let Some(t) = context.transport().tempo {
-                for lane in dsp.lanes.iter_mut() {
-                    lane.delay.set_bpm(t as f32);
-                }
+                dsp.amb.delay.set_bpm(t as f32);
             }
         }
 
@@ -1030,13 +1030,13 @@ impl Plugin for Revaanp {
             if chans.len() == 1 {
                 let ch = &mut chans[0];
                 for s in ch.iter_mut() {
-                    *s = dsp.process(*s, *s, ENGINE_SR).0;
+                    *s = dsp.process(*s, *s).0;
                 }
             } else {
                 let (left, right) = chans.split_at_mut(1);
                 let (l, r) = (&mut left[0], &mut right[0]);
                 for i in 0..n {
-                    let (a, b) = dsp.process(l[i], r[i], ENGINE_SR);
+                    let (a, b) = dsp.process(l[i], r[i]);
                     l[i] = a;
                     r[i] = b;
                 }

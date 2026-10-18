@@ -341,6 +341,12 @@ pub struct LaneParams {
     pub ir_level: f32,
     pub room_send: f32,
     pub room_size: RoomSize,
+    pub gate_thr: f32,
+}
+
+/// Snapshot da ambiência (fora do núcleo mono; sempre estéreo).
+#[derive(Debug, Clone, Copy)]
+pub struct AmbParams {
     pub delay_on: bool,
     pub delay_sync: bool,
     pub delay_pingpong: bool,
@@ -356,7 +362,6 @@ pub struct LaneParams {
     pub reverb_decay: f32,
     pub reverb_lowcut: f32,
     pub reverb_highcut: f32,
-    pub gate_thr: f32,
 }
 
 /// Snapshot completo dos parâmetros (scalars; `Copy`, sem alocação).
@@ -373,6 +378,7 @@ pub struct Params {
     pub room_send: f32,
     pub room_size: RoomSize,
     pub lanes: [LaneParams; 2],
+    pub amb: AmbParams,
 }
 
 impl Params {
@@ -394,24 +400,10 @@ impl Params {
                 ir_level: l.ir_level,
                 room_send: l.room.send,
                 room_size: l.room.size,
-                delay_on: l.delay.on,
-                delay_sync: l.delay.sync,
-                delay_pingpong: l.delay.pingpong,
-                delay_time_ms: l.delay.time_ms,
-                delay_beats: l.delay.beats,
-                delay_feedback: l.delay.feedback,
-                delay_mix: l.delay.mix,
-                delay_tone: l.delay.tone,
-                reverb_mode: l.reverb.mode,
-                reverb_on: l.reverb.on,
-                reverb_mix: l.reverb.mix,
-                reverb_predelay_ms: l.reverb.predelay_ms,
-                reverb_decay: l.reverb.decay,
-                reverb_lowcut: l.reverb.lowcut,
-                reverb_highcut: l.reverb.highcut,
                 gate_thr: l.gate.threshold_db,
             }
         }
+        let a = &c.amb;
         Self {
             input_db: c.util.input_db,
             output_db: c.util.output_db,
@@ -424,6 +416,23 @@ impl Params {
             room_send: c.cab.room_send,
             room_size: c.cab.room_size,
             lanes: [lane(&c.lanes[0]), lane(&c.lanes[1])],
+            amb: AmbParams {
+                delay_on: a.delay.on,
+                delay_sync: a.delay.sync,
+                delay_pingpong: a.delay.pingpong,
+                delay_time_ms: a.delay.time_ms,
+                delay_beats: a.delay.beats,
+                delay_feedback: a.delay.feedback,
+                delay_mix: a.delay.mix,
+                delay_tone: a.delay.tone,
+                reverb_mode: a.reverb.mode,
+                reverb_on: a.reverb.on,
+                reverb_mix: a.reverb.mix,
+                reverb_predelay_ms: a.reverb.predelay_ms,
+                reverb_decay: a.reverb.decay,
+                reverb_lowcut: a.reverb.lowcut,
+                reverb_highcut: a.reverb.highcut,
+            },
         }
     }
 }
@@ -503,28 +512,29 @@ fn apply_params(dst: &mut Chain, p: &Params) {
         if d.room.size != s.room_size {
             d.room.set_size(s.room_size);
         }
-        d.delay.on = s.delay_on;
-        d.delay.sync = s.delay_sync;
-        d.delay.pingpong = s.delay_pingpong;
-        d.delay.time_ms = s.delay_time_ms;
-        d.delay.beats = s.delay_beats;
-        d.delay.feedback = s.delay_feedback;
-        d.delay.mix = s.delay_mix;
-        d.delay.set_tone(s.delay_tone);
-        if d.reverb.mode != s.reverb_mode {
-            d.reverb.mode = s.reverb_mode;
-            d.reverb.reset();
-        }
-        d.reverb.on = s.reverb_on;
-        d.reverb.mix = s.reverb_mix;
-        d.reverb.predelay_ms = s.reverb_predelay_ms;
-        d.reverb.decay = s.reverb_decay;
-        d.reverb.lowcut = s.reverb_lowcut;
-        d.reverb.highcut = s.reverb_highcut;
-        // Cortes da reverb dependem de biquads; recalcula como o Rig já faz.
-        d.reverb.update_filters();
         d.gate.threshold_db = s.gate_thr;
     }
+    // Ambiência: única e estéreo, fora das vias.
+    let a = &mut dst.amb;
+    a.delay.on = p.amb.delay_on;
+    a.delay.sync = p.amb.delay_sync;
+    a.delay.pingpong = p.amb.delay_pingpong;
+    a.delay.time_ms = p.amb.delay_time_ms;
+    a.delay.beats = p.amb.delay_beats;
+    a.delay.feedback = p.amb.delay_feedback;
+    a.delay.mix = p.amb.delay_mix;
+    a.delay.set_tone(p.amb.delay_tone);
+    if a.reverb.mode != p.amb.reverb_mode {
+        a.reverb.mode = p.amb.reverb_mode;
+        a.reverb.reset();
+    }
+    a.reverb.on = p.amb.reverb_on;
+    a.reverb.mix = p.amb.reverb_mix;
+    a.reverb.predelay_ms = p.amb.reverb_predelay_ms;
+    a.reverb.decay = p.amb.reverb_decay;
+    a.reverb.lowcut = p.amb.reverb_lowcut;
+    a.reverb.highcut = p.amb.reverb_highcut;
+    a.reverb.update_filters();
 }
 
 /// Motor + estados de reamostragem. Vive exclusivamente no callback de saída.
@@ -620,10 +630,8 @@ impl EngineState {
                 }
             }
             Cmd::Tap { prev, now } => {
-                for lane in self.chain.lanes.iter_mut() {
-                    lane.delay.tap_tempo(prev);
-                    lane.delay.tap_tempo(now);
-                }
+                self.chain.amb.delay.tap_tempo(prev);
+                self.chain.amb.delay.tap_tempo(now);
             }
             Cmd::Beep => {
                 self.test_left = MOTOR_SR as u64;
@@ -659,7 +667,7 @@ impl EngineState {
         let t = self.in_phase as f32;
         let l = self.in_prev_l + (self.in_cur_l - self.in_prev_l) * t;
         let r = self.in_prev_r + (self.in_cur_r - self.in_prev_r) * t;
-        let (mut ol, mut or) = self.chain.process(l, r, ENGINE_SR);
+        let (mut ol, mut or) = self.chain.process(l, r);
         shared.clock.fetch_add(1, Ordering::Relaxed);
         if self.test_left > 0 {
             self.test_left -= 1;

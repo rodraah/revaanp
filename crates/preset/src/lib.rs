@@ -195,7 +195,7 @@ impl Preset {
                 gate_thr: -70.0,
                 input_db: 0.0,
                 output_db: 0.0,
-                stereo: true,
+                stereo: false,
             },
             Preset {
                 version: 1,
@@ -283,7 +283,7 @@ impl Preset {
                 gate_thr: -50.0,
                 input_db: 3.0,
                 output_db: 1.0,
-                stereo: true,
+                stereo: false,
             },
         ]
     }
@@ -491,6 +491,15 @@ mod tests {
             std::process::id(),
             since
         ))
+    }
+
+    #[test]
+    fn presets_de_fabrica_sao_mono() {
+        // Ambiência é sempre estéreo; o flag `stereo` só liga duas vias de
+        // amp/IR, e o padrão de fábrica é uma via só.
+        for p in Preset::factory_init() {
+            assert!(!p.stereo, "preset de fábrica em estéreo: {}", p.name);
+        }
     }
 
     #[test]

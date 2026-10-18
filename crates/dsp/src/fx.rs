@@ -379,9 +379,15 @@ impl Delay {
         }
         wl = self.lp_l.process(wl);
         wr = self.lp_r.process(wr);
-        // NOTE: lowpass compartilhado p/ simplicidade no MVP (L/R passam em série)
-        self.buf_l[self.w] = x.0 + wl * self.feedback;
-        self.buf_r[self.w] = x.1 + wr * self.feedback;
+        // Ping-pong: a entrada entra só de um lado. Com fonte mono, alimentar os
+        // dois buffers deixa-os idênticos e o ping-pong não abre nada.
+        let (il, ir) = if self.pingpong {
+            (0.5 * (x.0 + x.1), 0.0)
+        } else {
+            (x.0, x.1)
+        };
+        self.buf_l[self.w] = il + wl * self.feedback;
+        self.buf_r[self.w] = ir + wr * self.feedback;
         self.w = (self.w + 1) % n;
         (
             x.0 * (1.0 - self.mix) + wl * self.mix,
@@ -391,6 +397,10 @@ impl Delay {
 }
 
 /// Reverb Hall/Plate (Schroeder/Freeverb-like) + pré-delay + cortes.
+///
+/// Estéreo: duas bancadas de combs/allpass, com espalhamento de 23 amostras
+/// entre L e R (receita do Freeverb). É o que abre a ambiência mesmo quando a
+/// fonte é mono.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoomMode {
     Hall,
@@ -406,18 +416,22 @@ pub struct Reverb {
     pub decay: f32, // 0..1 feedback dos combs
     pub lowcut: f32,
     pub highcut: f32,
-    comb: [[Vec<f32>; 2]; 4],
-    ci: [usize; 4],
+    /// [canal][comb] e [canal][allpass].
+    comb: [[Vec<f32>; 4]; 2],
+    ci: [[usize; 4]; 2],
     allp: [[Vec<f32>; 2]; 2],
-    ai: [usize; 2],
+    ai: [[usize; 2]; 2],
     pre: Vec<f32>,
     pre_w: usize,
-    lp: Biquad,
-    hp: Biquad,
+    lp: [Biquad; 2],
+    hp: [Biquad; 2],
     sr: f32,
 }
 
 impl Reverb {
+    /// Espalhamento L/R das bancadas (mesmo valor do Freeverb).
+    const SPREAD: usize = 23;
+
     pub fn new() -> Self {
         let mut r = Self {
             on: false,
@@ -428,13 +442,13 @@ impl Reverb {
             lowcut: 0.0,
             highcut: 20000.0,
             comb: Default::default(),
-            ci: [0; 4],
+            ci: [[0; 4]; 2],
             allp: Default::default(),
-            ai: [0; 2],
+            ai: [[0; 2]; 2],
             pre: vec![0.0; 2048],
             pre_w: 0,
-            lp: Biquad::default(),
-            hp: Biquad::default(),
+            lp: [Biquad::default(), Biquad::default()],
+            hp: [Biquad::default(), Biquad::default()],
             sr: 44100.0,
         };
         r.setup();
@@ -447,22 +461,25 @@ impl Reverb {
             RoomMode::Hall => ([1116, 1188, 1277, 1356], [556, 441]),
             RoomMode::Plate => ([673, 707, 773, 839], [347, 309]),
         };
-        for i in 0..4 {
-            self.comb[i][0] = vec![0.0; cl[i]];
-            self.comb[i][1] = vec![0.0; cl[i]];
-            self.ci[i] = 0;
-        }
-        for i in 0..2 {
-            self.allp[i][0] = vec![0.0; al[i]];
-            self.allp[i][1] = vec![0.0; al[i]];
-            self.ai[i] = 0;
+        for c in 0..2 {
+            let sp = c * Self::SPREAD;
+            for i in 0..4 {
+                self.comb[c][i] = vec![0.0; cl[i] + sp];
+                self.ci[c][i] = 0;
+            }
+            for i in 0..2 {
+                self.allp[c][i] = vec![0.0; al[i] + sp];
+                self.ai[c][i] = 0;
+            }
         }
         let pn = (250.0 * self.sr / 1000.0) as usize;
         self.pre = vec![0.0; pn.max(1)];
         self.pre_w = 0;
-        self.lp.lowpass(self.highcut.max(100.0), self.sr);
-        if self.lowcut > 0.0 {
-            self.hp.highpass(self.lowcut, self.sr);
+        for c in 0..2 {
+            self.lp[c].lowpass(self.highcut.max(100.0), self.sr);
+            if self.lowcut > 0.0 {
+                self.hp[c].highpass(self.lowcut, self.sr);
+            }
         }
     }
 
@@ -473,9 +490,11 @@ impl Reverb {
 
     /// Recalcula só os cortes (sem realocar; seguro p/ chamar todo frame).
     pub fn update_filters(&mut self) {
-        self.lp.lowpass(self.highcut.max(100.0), self.sr);
-        if self.lowcut > 0.0 {
-            self.hp.highpass(self.lowcut, self.sr);
+        for c in 0..2 {
+            self.lp[c].lowpass(self.highcut.max(100.0), self.sr);
+            if self.lowcut > 0.0 {
+                self.hp[c].highpass(self.lowcut, self.sr);
+            }
         }
     }
 
@@ -483,47 +502,52 @@ impl Reverb {
         self.setup();
     }
 
-    pub fn process(&mut self, x: f32) -> f32 {
+    /// Processa um quadro estéreo (a soma mono alimenta as duas bancadas).
+    pub fn process(&mut self, x: (f32, f32)) -> (f32, f32) {
         if !self.on {
             return x;
         }
-        // pré-delay
+        // pré-delay (escreve antes de ler: com 0 ms a amostra sai na hora)
+        let m = 0.5 * (x.0 + x.1);
         let pn = self.pre.len();
         let y = if pn > 1 {
-            let rp =
-                (self.pre_w + pn - pn.min((self.predelay_ms * self.sr / 1000.0) as usize)) % pn;
-            let v = self.pre[rp];
-            self.pre[self.pre_w] = x;
+            self.pre[self.pre_w] = m;
+            let d = ((self.predelay_ms * self.sr / 1000.0) as usize).min(pn - 1);
+            let rp = (self.pre_w + pn - d) % pn;
             self.pre_w = (self.pre_w + 1) % pn;
-            v
+            self.pre[rp]
         } else {
-            x
+            m
         };
-        let mut o = 0.0f32;
-        for i in 0..4 {
-            let n = self.comb[i][0].len();
-            let v = self.comb[i][0][self.ci[i]];
-            let d = self.comb[i][1][self.ci[i]];
-            self.comb[i][1][self.ci[i]] = v * 0.2 + d * 0.8;
-            self.comb[i][0][self.ci[i]] = y + v * self.decay;
-            o += v;
-            self.ci[i] = (self.ci[i] + 1) % n;
+        let mut wet = [0.0f32; 2];
+        for c in 0..2 {
+            let mut o = 0.0f32;
+            for i in 0..4 {
+                let n = self.comb[c][i].len();
+                let v = self.comb[c][i][self.ci[c][i]];
+                self.comb[c][i][self.ci[c][i]] = y + v * self.decay;
+                o += v;
+                self.ci[c][i] = (self.ci[c][i] + 1) % n;
+            }
+            for i in 0..2 {
+                let n = self.allp[c][i].len();
+                let v = self.allp[c][i][self.ai[c][i]];
+                let nv = o + v * 0.5;
+                self.allp[c][i][self.ai[c][i]] = nv;
+                o = v - nv * 0.5;
+                self.ai[c][i] = (self.ai[c][i] + 1) % n;
+            }
+            let mut w = o * 0.25;
+            w = self.lp[c].process(w);
+            if self.lowcut > 0.0 {
+                w = self.hp[c].process(w);
+            }
+            wet[c] = w;
         }
-        let al = [self.allp[0][0].len(), self.allp[1][0].len()];
-        for i in 0..2 {
-            let n = al[i];
-            let v = self.allp[i][0][self.ai[i]];
-            let nv = o + v * 0.5;
-            self.allp[i][0][self.ai[i]] = nv;
-            o = v - nv * 0.5;
-            self.ai[i] = (self.ai[i] + 1) % n;
-        }
-        let mut w = o * 0.25;
-        w = self.lp.process(w);
-        if self.lowcut > 0.0 {
-            w = self.hp.process(w);
-        }
-        x * (1.0 - self.mix) + w * self.mix
+        (
+            x.0 * (1.0 - self.mix) + wet[0] * self.mix,
+            x.1 * (1.0 - self.mix) + wet[1] * self.mix,
+        )
     }
 }
 

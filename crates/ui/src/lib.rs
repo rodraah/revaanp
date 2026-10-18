@@ -418,28 +418,30 @@ impl Rig {
             if l.room.size != rs {
                 l.room.set_size(rs);
             }
-            l.delay.on = p.delay.on;
-            l.delay.sync = p.delay.sync;
-            l.delay.pingpong = p.delay.pingpong;
-            l.delay.time_ms = p.delay.time_ms;
-            l.delay.beats = p.delay.beats;
-            l.delay.feedback = p.delay.feedback;
-            l.delay.mix = p.delay.mix;
-            l.delay.set_tone(p.delay.tone);
-            let rm = cv_rmode(p.reverb.mode);
-            if l.reverb.mode != rm {
-                l.reverb.mode = rm;
-                l.reverb.reset();
-            }
-            l.reverb.on = p.reverb.on;
-            l.reverb.mix = p.reverb.mix;
-            l.reverb.predelay_ms = p.reverb.predelay_ms;
-            l.reverb.decay = p.reverb.decay;
-            l.reverb.lowcut = p.reverb.lowcut;
-            l.reverb.highcut = p.reverb.highcut;
-            l.reverb.update_filters();
             l.gate.threshold_db = p.gate_thr;
         }
+        // Ambiência é única e estéreo (fora do núcleo mono).
+        let a = &mut self.dsp.amb;
+        a.delay.on = p.delay.on;
+        a.delay.sync = p.delay.sync;
+        a.delay.pingpong = p.delay.pingpong;
+        a.delay.time_ms = p.delay.time_ms;
+        a.delay.beats = p.delay.beats;
+        a.delay.feedback = p.delay.feedback;
+        a.delay.mix = p.delay.mix;
+        a.delay.set_tone(p.delay.tone);
+        let rm = cv_rmode(p.reverb.mode);
+        if a.reverb.mode != rm {
+            a.reverb.mode = rm;
+            a.reverb.reset();
+        }
+        a.reverb.on = p.reverb.on;
+        a.reverb.mix = p.reverb.mix;
+        a.reverb.predelay_ms = p.reverb.predelay_ms;
+        a.reverb.decay = p.reverb.decay;
+        a.reverb.lowcut = p.reverb.lowcut;
+        a.reverb.highcut = p.reverb.highcut;
+        a.reverb.update_filters();
     }
 
     /// Troca taxa do host (recalcula filtros; motor amX segue 44100).
@@ -909,7 +911,10 @@ fn bar_util(ui: &mut Ui, r: &mut Rig) {
         ui.add(egui::Slider::new(&mut p.gate_thr, -80.0..=0.0).suffix(" dB"));
         ui.label("Out");
         ui.add(egui::Slider::new(&mut p.output_db, -24.0..=24.0).suffix(" dB"));
-        ui.checkbox(&mut p.stereo, "Estéreo");
+        ui.checkbox(&mut p.stereo, "Estéreo").on_hover_text(
+            "Processa L e R em vias separadas de amp/IR. O padrão é mono (uma via) — \
+             os efeitos de ambiência são sempre estéreo.",
+        );
         if ui.button("⤺").clicked() {
             r.undo();
         }

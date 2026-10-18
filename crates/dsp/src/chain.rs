@@ -1,5 +1,10 @@
-//! Cadeia completa: gate -> amp(amX) -> EQ -> cab(IR+room) -> delay -> reverb.
-//! Motor amX fixo a 44100 Hz; o chamador reamostra se preciso.
+//! Cadeia completa: núcleo mono (gate -> amp(amX) -> EQ -> cab(IR+cortes+room))
+//! + ambiência estéreo (delay -> reverb). Motor amX fixo a 44100 Hz; o chamador
+//! reamostra se preciso.
+//!
+//! O núcleo pode rodar em uma via (padrão, entrada somada) ou duas (modo
+//! estéreo: L e R por vias separadas). A ambiência é sempre estéreo e única,
+//! então delay/reverb continuam abrindo mesmo com o núcleo em mono.
 use crate::amx::Model;
 use crate::fx::{Biquad, Delay, Gate, Ir, Reverb, Room, RoomSize, SemiEq};
 
@@ -47,7 +52,7 @@ impl Default for CabParams {
     }
 }
 
-/// Uma via completa (mono). No modo estéreo há duas.
+/// Núcleo de uma via (mono). No modo estéreo há duas.
 pub struct Lane {
     pub amp: Option<Model>,
     pub amp_on: bool,
@@ -63,8 +68,6 @@ pub struct Lane {
     pub cab_lp: Biquad,
     pub cab_hp: Biquad,
     pub room: Room,
-    pub delay: Delay,
-    pub reverb: Reverb,
     pub gate: Gate,
 }
 
@@ -83,8 +86,6 @@ impl Lane {
             cab_lp: Biquad::default(),
             cab_hp: Biquad::default(),
             room: Room::new(),
-            delay: Delay::new(),
-            reverb: Reverb::new(),
             gate: Gate::default(),
         }
     }
@@ -98,8 +99,6 @@ impl Lane {
         self.cab_lp.reset();
         self.cab_hp.reset();
         self.room.reset();
-        self.delay.reset();
-        self.reverb.reset();
         self.gate.reset();
     }
 
@@ -115,8 +114,9 @@ impl Lane {
         // bypass por ganho unitário quando desligados é feito no process
     }
 
-    pub fn process(&mut self, x: f32, u: &UtilParams, cab: &CabParams, sr: f32) -> f32 {
-        let _ = sr;
+    /// Processa um quadro do núcleo (mono). Ganho/limiter de saída ficam no
+    /// [`Chain`], depois da ambiência.
+    pub fn process(&mut self, x: f32, u: &UtilParams, cab: &CabParams) -> f32 {
         let mut y = x * 10.0f32.powf(u.input_db / 20.0);
         self.gate.threshold_db = u.gate_thr;
         y = self.gate.process(y);
@@ -140,18 +140,46 @@ impl Lane {
             y *= 10.0f32.powf(cab.level_db / 20.0) * self.ir_level;
             y += self.room.process(y);
         }
-        let (dl, _) = self.delay.process((y, y));
-        y = dl;
-        y = self.reverb.process(y);
-        (y * 10.0f32.powf(u.output_db / 20.0)).tanh()
+        y
     }
 }
 
-/// Cadeia (1 ou 2 vias).
+/// Ambiência estéreo (fora do núcleo mono): delay -> reverb.
+pub struct Ambience {
+    pub delay: Delay,
+    pub reverb: Reverb,
+}
+
+impl Ambience {
+    pub fn new() -> Self {
+        Self {
+            delay: Delay::new(),
+            reverb: Reverb::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.delay.reset();
+        self.reverb.reset();
+    }
+
+    pub fn set_sr(&mut self, sr: f32) {
+        self.delay.set_sr(sr);
+        self.reverb.set_sr(sr);
+    }
+
+    pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let (l, r) = self.delay.process((l, r));
+        self.reverb.process((l, r))
+    }
+}
+
+/// Cadeia (1 ou 2 vias no núcleo + ambiência estéreo).
 pub struct Chain {
     pub lanes: [Lane; 2],
     pub util: UtilParams,
     pub cab: CabParams,
+    pub amb: Ambience,
 }
 
 impl Chain {
@@ -160,6 +188,7 @@ impl Chain {
             lanes: [Lane::new(), Lane::new()],
             util: UtilParams::default(),
             cab: CabParams::default(),
+            amb: Ambience::new(),
         }
     }
 
@@ -167,6 +196,7 @@ impl Chain {
         for l in self.lanes.iter_mut() {
             l.reset();
         }
+        self.amb.reset();
     }
 
     /// Atualiza taxa de amostragem (filtros dependentes). Motor amX segue 44100.
@@ -175,21 +205,22 @@ impl Chain {
             l.eq.update(sr);
             let (lo, hi) = (l.cab_lo, l.cab_hi);
             l.update_cab_filters(lo, hi, sr);
-            l.delay.set_sr(sr);
-            l.reverb.set_sr(sr);
         }
+        self.amb.set_sr(sr);
     }
 
-    /// Processa um quadro. `sr` informa filtros que dependem da taxa.
-    pub fn process(&mut self, l: f32, r: f32, sr: f32) -> (f32, f32) {
-        if self.util.stereo {
-            let a = self.lanes[0].process(l, &self.util, &self.cab, sr);
-            let b = self.lanes[1].process(r, &self.util, &self.cab, sr);
+    /// Processa um quadro estéreo.
+    pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let (a, b) = if self.util.stereo {
+            let a = self.lanes[0].process(l, &self.util, &self.cab);
+            let b = self.lanes[1].process(r, &self.util, &self.cab);
             (a, b)
         } else {
-            let m = 0.5 * (l + r);
-            let y = self.lanes[0].process(m, &self.util, &self.cab, sr);
+            let y = self.lanes[0].process(0.5 * (l + r), &self.util, &self.cab);
             (y, y)
-        }
+        };
+        let (a, b) = self.amb.process(a, b);
+        let g = 10.0f32.powf(self.util.output_db / 20.0);
+        ((a * g).tanh(), (b * g).tanh())
     }
 }

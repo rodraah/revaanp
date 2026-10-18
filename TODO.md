@@ -4,8 +4,7 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 
 ### a corrigir: 
 
-- o processamento deve ser MONO por padrão - corrijir nos presets de fábrica
-  - Inclusive, esse "processamento MONO" se refere ao AMP/IR, os efeitos de ambiência devem ser sempre em STEREO.
+- o usuário não deveria ter que entrar na tela de config. de áudio toda vez. o app deveria salvar o estado da última alteração e se o usuário precisar mudar ele muda nas configs.
 
 ### a implementar no futuro: 
 
