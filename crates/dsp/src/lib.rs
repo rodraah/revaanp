@@ -101,6 +101,66 @@ mod tests {
     }
 
     #[test]
+    fn biquad_cortes_com_ganho_unitario() {
+        // Low-pass: DC unitário.
+        let mut lp = Biquad::default();
+        lp.lowpass(1000.0, 44100.0);
+        let mut y = 0.0;
+        for _ in 0..4000 {
+            y = lp.process(1.0);
+        }
+        assert!((y - 1.0).abs() < 1e-3, "low-pass DC={y}");
+
+        // High-pass: Nyquist (alternância) unitário.
+        let mut hp = Biquad::default();
+        hp.highpass(1000.0, 44100.0);
+        for i in 0..4000 {
+            y = hp.process(if i % 2 == 0 { 1.0 } else { -1.0 });
+        }
+        assert!((y.abs() - 1.0).abs() < 1e-2, "high-pass Nyquist={y}");
+    }
+
+    #[test]
+    fn cortes_do_cab_nao_aumentam_o_nivel() {
+        // Ruído branco pela cadeia (amp desligado): engatar low/high-cut só
+        // pode tirar energia — nunca somar (bug de ganho 2x nos biquads).
+        fn rms(lo: f32, hi: f32) -> f32 {
+            let mut c = Chain::new();
+            c.lanes[0].amp_on = false;
+            c.lanes[0].delay.on = false;
+            c.lanes[0].reverb.on = false;
+            c.cab.on = true;
+            c.cab.room_send = 0.0;
+            c.lanes[0].update_cab_filters(lo, hi, ENGINE_SR);
+            let mut rng = 0x2545F4914F6CDD1Du64;
+            let (mut acc, mut n) = (0.0f64, 0usize);
+            let total = 44100;
+            for i in 0..total {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                let x = 0.1 * ((rng >> 40) as f32 / 8388608.0 - 1.0);
+                let (y, _) = c.process(x, x, ENGINE_SR);
+                if i > total / 2 {
+                    acc += (y as f64) * (y as f64);
+                    n += 1;
+                }
+            }
+            (acc / n as f64).sqrt() as f32
+        }
+        let base = rms(0.0, 20000.0);
+        for &(lo, hi) in &[
+            (0.0, 12000.0),
+            (0.0, 8000.0),
+            (80.0, 20000.0),
+            (300.0, 20000.0),
+        ] {
+            let db = 20.0 * (rms(lo, hi) / base).log10();
+            assert!(db <= 0.2, "low-cut={lo} high-cut={hi}: {db:+.2} dB");
+        }
+    }
+
+    #[test]
     fn ir_convolution_matches_naive() {
         let taps: Vec<f32> = (0..37).map(|i| ((i as f32) * 0.7).sin() * 0.3).collect();
         let n = taps.len();

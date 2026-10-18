@@ -79,28 +79,18 @@ impl Biquad {
         let w = 2.0 * std::f32::consts::PI * freq / sr;
         let c = w.cos();
         let alpha = w.sin() / 2.0;
-        self.setup(
-            1.0 - c,
-            2.0 * (1.0 - c),
-            1.0 - c,
-            1.0 + alpha,
-            -2.0 * c,
-            1.0 - alpha,
-        );
+        // RBJ: b0/b2 = (1 - cos)/2 e b1 = 1 - cos (ganho 1 na banda passante).
+        let h = 0.5 * (1.0 - c);
+        self.setup(h, 2.0 * h, h, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
     }
 
     pub fn highpass(&mut self, freq: f32, sr: f32) {
         let w = 2.0 * std::f32::consts::PI * freq / sr;
         let c = w.cos();
         let alpha = w.sin() / 2.0;
-        self.setup(
-            1.0 + c,
-            -2.0 * (1.0 + c),
-            1.0 + c,
-            1.0 + alpha,
-            -2.0 * c,
-            1.0 - alpha,
-        );
+        // RBJ: b0/b2 = (1 + cos)/2 e b1 = -(1 + cos) (ganho 1 na banda passante).
+        let h = 0.5 * (1.0 + c);
+        self.setup(h, -2.0 * h, h, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
     }
 
     pub fn process(&mut self, x: f32) -> f32 {
