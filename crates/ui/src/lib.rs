@@ -4,7 +4,9 @@ use egui::{Context, Ui};
 use revaanp_dsp::{Chain, Gen, Model};
 use revaanp_preset::{Preset, PresetStore};
 use std::collections::HashSet;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 fn cv_room(s: revaanp_preset::RoomSize) -> revaanp_dsp::RoomSize {
     match s {
@@ -58,11 +60,48 @@ pub struct Rig {
     amp_dir_pos: usize,
     ir_dir_files: Vec<String>,
     ir_dir_pos: usize,
+    /// Seleção de arquivo em andamento (o diálogo roda em outra thread).
+    pick: Option<PickJob>,
+}
+
+/// Qual arquivo o usuário pediu no seletor (define filtro e destino).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickKind {
+    Amp,
+    Ir,
+}
+
+/// Pedido de seleção em andamento. O `rfd` bloqueia a thread que o chama, então
+/// o diálogo roda numa thread própria e o resultado chega por este canal —
+/// a UI nunca fica "não respondendo" enquanto a janela de arquivos está aberta.
+struct PickJob {
+    kind: PickKind,
+    rx: Receiver<Option<PathBuf>>,
+}
+
+/// Abre o diálogo do sistema numa thread própria e devolve o pedido pendente.
+fn spawn_pick(kind: PickKind) -> PickJob {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let dlg = rfd::FileDialog::new();
+        let dlg = match kind {
+            PickKind::Amp => dlg.add_filter("amX", AMP_EXTS),
+            PickKind::Ir => dlg.add_filter("IR", IR_EXTS),
+        };
+        // Se o canal sumiu (UI fechou), o resultado é descartado.
+        let _ = tx.send(dlg.pick_file());
+    });
+    PickJob { kind, rx }
 }
 
 impl Rig {
     pub fn new() -> Self {
         let store = PresetStore::new().unwrap_or_else(|_| PresetStore::empty());
+        Self::with_store(store)
+    }
+
+    /// Constrói com um store já pronto (testes usam [`PresetStore::empty`]).
+    fn with_store(store: PresetStore) -> Self {
         let current = store.factory.first().cloned().unwrap_or_default();
         let mut r = Self {
             dsp: Chain::new(),
@@ -86,6 +125,7 @@ impl Rig {
             amp_dir_pos: 0,
             ir_dir_files: Vec::new(),
             ir_dir_pos: 0,
+            pick: None,
         };
         r.apply(&r.current.clone(), true);
         r.undo.clear();
@@ -229,7 +269,7 @@ impl Rig {
     }
 
     fn refresh_ir_dir(&mut self, path: &str) {
-        self.ir_dir_files = sib_files(path, &["wav", "aif", "aiff", "flac"]);
+        self.ir_dir_files = sib_files(path, IR_EXTS);
         self.ir_dir_pos = self
             .ir_dir_files
             .iter()
@@ -257,6 +297,52 @@ impl Rig {
         let p = self.ir_dir_files[self.ir_dir_pos].clone();
         self.push_undo();
         self.load_ir(&p);
+    }
+
+    /// Inicia a escolha de arquivo (ignora se já há uma em andamento). O diálogo
+    /// abre numa thread própria e o resultado é coletado por [`Self::poll_pick`].
+    pub fn start_pick(&mut self, kind: PickKind) {
+        if self.pick.is_some() {
+            return;
+        }
+        self.status = match kind {
+            PickKind::Amp => "escolhendo amp (amX)…".into(),
+            PickKind::Ir => "escolhendo IR…".into(),
+        };
+        self.pick = Some(spawn_pick(kind));
+    }
+
+    /// Coleta o resultado do diálogo — chamado todo frame e **nunca bloqueia**.
+    pub fn poll_pick(&mut self) {
+        let res = match self.pick.as_ref().map(|j| j.rx.try_recv()) {
+            None => return,
+            Some(Ok(v)) => v,
+            Some(Err(TryRecvError::Empty)) => return,
+            // Thread do diálogo caiu sem responder: trata como cancelado.
+            Some(Err(TryRecvError::Disconnected)) => None,
+        };
+        let Some(job) = self.pick.take() else {
+            return;
+        };
+        let Some(path) = res else {
+            self.status = "seleção cancelada".into();
+            return;
+        };
+        let p = path.to_string_lossy().to_string();
+        self.push_undo();
+        match job.kind {
+            PickKind::Amp => {
+                self.load_amp(&p);
+            }
+            PickKind::Ir => {
+                self.load_ir(&p);
+            }
+        }
+    }
+
+    /// `true` enquanto um diálogo de arquivo está aberto.
+    pub fn picking(&self) -> bool {
+        self.pick.is_some()
     }
 
     /// Dois toques definem o tempo livre do delay (sem depender do transporte do host).
@@ -372,6 +458,9 @@ pub const AMP_EXTS: &[&str] = &[
     "am4Data", "am5Data",
 ];
 
+/// Extensões de IR aceitas (filtro do seletor e navegação `⏮/⏭`).
+pub const IR_EXTS: &[&str] = &["wav", "aif", "aiff", "flac"];
+
 /// Geração de um blob cru (sem header) pela extensão, ignorando caixa e o
 /// sufixo `Data` (ex.: `.am4Data` → Am4).
 fn guess_gen(path: &str) -> Gen {
@@ -413,6 +502,63 @@ mod tests {
         for e in ["am3data", "am3Data", "am4Data", "am2Data", "am5Data", "am3"] {
             assert!(AMP_EXTS.contains(&e), "faltando extensão {e}");
         }
+    }
+
+    /// Rig sem tocar no diretório de config do usuário.
+    fn rig_for_test() -> Rig {
+        Rig::with_store(PresetStore::empty())
+    }
+
+    /// O diálogo roda fora da UI: nada acontece até o resultado chegar, e a
+    /// falta de resposta não pode travar a interface.
+    #[test]
+    fn pick_conclui_so_quando_chega_o_resultado() {
+        let mut r = rig_for_test();
+        let (tx, rx) = channel();
+        r.pick = Some(PickJob {
+            kind: PickKind::Amp,
+            rx,
+        });
+        assert!(r.picking());
+        r.poll_pick();
+        assert!(r.picking(), "sem resposta não pode concluir o pedido");
+        tx.send(None).unwrap();
+        r.poll_pick();
+        assert!(!r.picking());
+        assert!(r.status.contains("cancelad"), "status={}", r.status);
+    }
+
+    /// Thread do diálogo morrendo sem responder não deixa o pedido preso
+    /// (senão o botão "Carregar…" ficaria desabilitado para sempre).
+    #[test]
+    fn pick_thread_morta_libera_o_pedido() {
+        let mut r = rig_for_test();
+        let (tx, rx) = channel::<Option<PathBuf>>();
+        r.pick = Some(PickJob {
+            kind: PickKind::Ir,
+            rx,
+        });
+        drop(tx);
+        r.poll_pick();
+        assert!(!r.picking());
+    }
+
+    /// Caminho inválido é reportado no status (sem pânico) e a troca é desfazível.
+    #[test]
+    fn pick_com_caminho_invalido_avisa_e_libera() {
+        let mut r = rig_for_test();
+        let (tx, rx) = channel();
+        r.pick = Some(PickJob {
+            kind: PickKind::Amp,
+            rx,
+        });
+        tx.send(Some(PathBuf::from("/nao/existe/xyz.am3Data")))
+            .unwrap();
+        let undo_antes = r.undo.len();
+        r.poll_pick();
+        assert!(!r.picking());
+        assert!(r.status.starts_with("amp:"), "status={}", r.status);
+        assert_eq!(r.undo.len(), undo_antes + 1);
     }
 }
 
@@ -518,6 +664,7 @@ fn pct_slider(ui: &mut Ui, label: &str, v: &mut f32, max: f32) {
 
 fn screen_amp(ui: &mut Ui, r: &mut Rig) {
     ui.heading("Amplificador");
+    let busy = r.picking();
     ui.horizontal(|ui| {
         ui.label(format!("Arquivo: {}", r.amp_label));
         if ui.button("⏮").clicked() {
@@ -528,14 +675,11 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
             r.push_undo();
             r.browse_amp(1);
         }
-        if ui.button("Carregar…").clicked() {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("amX", AMP_EXTS)
-                .pick_file()
-            {
-                r.push_undo();
-                r.load_amp(&p.to_string_lossy());
-            }
+        if ui.add_enabled(!busy, egui::Button::new("Carregar…")).clicked() {
+            r.start_pick(PickKind::Amp);
+        }
+        if busy {
+            ui.spinner();
         }
     });
     let p = &mut r.current;
@@ -564,6 +708,7 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
 
 fn screen_cab(ui: &mut Ui, r: &mut Rig) {
     ui.heading("Gabinete (IR)");
+    let busy = r.picking();
     ui.horizontal(|ui| {
         ui.label(format!("IR: {}", r.ir_label));
         if ui.button("⏮").clicked() {
@@ -574,14 +719,11 @@ fn screen_cab(ui: &mut Ui, r: &mut Rig) {
             r.push_undo();
             r.browse_ir(1);
         }
-        if ui.button("Carregar…").clicked() {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("IR", &["wav", "aif", "aiff", "flac"])
-                .pick_file()
-            {
-                r.push_undo();
-                r.load_ir(&p.to_string_lossy());
-            }
+        if ui.add_enabled(!busy, egui::Button::new("Carregar…")).clicked() {
+            r.start_pick(PickKind::Ir);
+        }
+        if busy {
+            ui.spinner();
         }
     });
     let p = &mut r.current;
@@ -789,6 +931,12 @@ fn bar_util(ui: &mut Ui, r: &mut Rig) {
 
 /// Desenha a UI completa. Chamar todo frame; `changed` indica edição p/ undo.
 pub fn show(ctx: &Context, r: &mut Rig) {
+    // Resultado do seletor de arquivos (o diálogo roda em outra thread).
+    r.poll_pick();
+    if r.picking() {
+        // Mantém o repaint vivo enquanto o diálogo está aberto.
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
     egui::TopBottomPanel::top("top").show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.selectable_value(&mut r.screen, Screen::Amp, "Amp");
