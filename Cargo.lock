@@ -3024,11 +3024,14 @@ name = "revaanp-standalone"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "directories",
  "eframe",
  "egui",
  "revaanp-dsp",
  "revaanp-preset",
  "revaanp-ui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

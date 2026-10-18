@@ -4,10 +4,11 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 
 ### a corrigir: 
 
-- o usuário não deveria ter que entrar na tela de config. de áudio toda vez. o app deveria salvar o estado da última alteração e se o usuário precisar mudar ele muda nas configs.
+
 
 ### a implementar no futuro: 
 
 - Implementar sugestões do header do amXData
+- Standalone: lembrar o RIG entre sessões (amp, IR e preset atual), como já será feito com a config de áudio.
 - UI bonita
 - Transpose

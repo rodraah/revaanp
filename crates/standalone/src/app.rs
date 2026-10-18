@@ -5,11 +5,16 @@
 //! comandos ([`Cmd`]) enfileirados a cada frame por [`RevaanpApp::sync_audio`].
 //! O caminho de áudio nunca bloqueia; comandos pendentes ficam p/ o próximo
 //! bloco.
+//!
+//! A última config de áudio fica em [`crate::config`]: ao abrir, o app
+//! reconecta sozinho e vai direto p/ o rig; se algo da config não existir mais
+//! (device/taxa), cai na tela de config já preenchida com o motivo.
 
 use crate::audio::{
     available_host_ids, beep_transient, connect, default_rate_idx, list_devices, Cmd, DeviceDesc,
     DeviceSel, EngineHandle, Params, TestHandle,
 };
+use crate::config::{self, AudioConfig};
 use cpal::HostId;
 use egui::{Color32, RichText};
 use revaanp_dsp::ENGINE_SR;
@@ -53,6 +58,68 @@ fn buf_label(b: Option<u32>) -> String {
         None => "Padrão".to_string(),
         Some(n) => format!("{n}"),
     }
+}
+
+/// Seleção resolvida a partir da config salva (índices da enumeração atual).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Resolved {
+    in_sel: usize,
+    in_rate: usize,
+    out_sel: usize,
+    out_rate: usize,
+    buf_sel: usize,
+    /// Itens salvos que não existem mais (vazio ⇒ config aplicável).
+    faltando: Vec<String>,
+}
+
+/// Host embutido no id de um dispositivo salvo (o `DeviceId` carrega o host).
+fn host_of(device_id: &str) -> Option<HostId> {
+    device_id.parse::<cpal::DeviceId>().ok().map(|i| i.host())
+}
+
+/// Casa a config salva com a enumeração atual — por id e por taxa, porque os
+/// índices mudam entre sessões. `cur` é o ponto de partida (o padrão já
+/// escolhido por `refresh_devices`), mantido quando o item salvo sumiu.
+fn resolve_saved(
+    saved: &AudioConfig,
+    in_devices: &[DeviceDesc],
+    out_devices: &[DeviceDesc],
+    buf_opts: &[Option<u32>],
+    cur: &Resolved,
+) -> Resolved {
+    let mut r = Resolved {
+        buf_sel: 0,
+        faltando: Vec::new(),
+        ..cur.clone()
+    };
+    match config::device_index(out_devices, &saved.out_id) {
+        Some(i) => {
+            r.out_sel = i;
+            match config::rate_index(&out_devices[i].rates, saved.out_rate) {
+                Some(rate) => r.out_rate = rate,
+                None => r
+                    .faltando
+                    .push(format!("taxa de saída {} Hz", saved.out_rate)),
+            }
+        }
+        None => r.faltando.push(format!("saída \"{}\"", saved.out_display)),
+    }
+    match config::device_index(in_devices, &saved.in_id) {
+        Some(i) => {
+            r.in_sel = i;
+            match config::rate_index(&in_devices[i].rates, saved.in_rate) {
+                Some(rate) => r.in_rate = rate,
+                None => r
+                    .faltando
+                    .push(format!("taxa de entrada {} Hz", saved.in_rate)),
+            }
+        }
+        None => r.faltando.push(format!("entrada \"{}\"", saved.in_display)),
+    }
+    // Buffer fora da lista (arquivo antigo/editado) cai no "Padrão", sem drama:
+    // não é motivo para deixar de reconectar.
+    r.buf_sel = config::buffer_index(buf_opts, saved.buffer).unwrap_or(0);
+    r
 }
 
 struct RevaanpApp {
@@ -105,10 +172,51 @@ impl RevaanpApp {
         };
         if app.hosts.is_empty() {
             app.cfg_error = "nenhum backend de áudio disponível neste sistema".to_string();
-        } else {
-            app.refresh_devices();
+            return app;
+        }
+        app.refresh_devices();
+        // Última config salva: reconecta sozinho e abre o rig. Qualquer item que
+        // não exista mais (device desplugado, taxa extinta) cai na tela de
+        // config com o motivo, com o que deu p/ recuperar já selecionado.
+        if let Some(saved) = config::load() {
+            match app.apply_saved(&saved) {
+                Ok(()) => app.do_connect(),
+                Err(why) => app.cfg_error = format!("config salva ignorada — {why}"),
+            }
         }
         app
+    }
+
+    /// Aplica a config salva na seleção atual — por id e por taxa, já que os
+    /// índices da enumeração mudam entre sessões. `Err` lista o que sumiu.
+    fn apply_saved(&mut self, saved: &AudioConfig) -> Result<(), String> {
+        // O host vem embutido no id do dispositivo salvo.
+        if let Some(h) = host_of(&saved.out_id).and_then(|h| self.hosts.iter().position(|x| *x == h))
+        {
+            if h != self.host_sel {
+                self.host_sel = h;
+                self.refresh_devices();
+            }
+        }
+        let cur = Resolved {
+            in_sel: self.in_sel,
+            in_rate: self.in_rate,
+            out_sel: self.out_sel,
+            out_rate: self.out_rate,
+            buf_sel: self.buf_sel,
+            faltando: Vec::new(),
+        };
+        let r = resolve_saved(saved, &self.in_devices, &self.out_devices, &BUF_OPTIONS, &cur);
+        self.in_sel = r.in_sel;
+        self.in_rate = r.in_rate;
+        self.out_sel = r.out_sel;
+        self.out_rate = r.out_rate;
+        self.buf_sel = r.buf_sel;
+        if r.faltando.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("{} indisponível(is) agora", r.faltando.join(", ")))
+        }
     }
 
     fn host(&self) -> Option<HostId> {
@@ -197,7 +305,8 @@ impl RevaanpApp {
                     "conectado: {} ({} Hz) → {} ({} Hz)",
                     h.in_label, h.in_rate, h.out_label, h.out_rate
                 );
-                if let Some(w) = &h.in_warn {
+                let warn = h.in_warn.clone();
+                if let Some(w) = &warn {
                     msg.push_str("\naviso: ");
                     msg.push_str(w);
                 }
@@ -207,7 +316,24 @@ impl RevaanpApp {
                 self.last_amp = "\0(forçar)".to_string();
                 self.last_ir = "\0(forçar)".to_string();
                 self.audio_note.clear();
+                // O rig não mostra `cfg_info`: repete o aviso da entrada lá.
+                if let Some(w) = warn {
+                    self.audio_note = format!("aviso: {w}");
+                }
                 self.view = View::Main;
+                // Guarda a seleção p/ reconectar sozinho na próxima abertura.
+                let cfg = AudioConfig {
+                    in_id: in_sel.id.clone(),
+                    in_display: in_sel.display.clone(),
+                    in_rate,
+                    out_id: out_sel.id.clone(),
+                    out_display: out_sel.display.clone(),
+                    out_rate,
+                    buffer: BUF_OPTIONS[self.buf_sel],
+                };
+                if let Err(e) = config::save(&cfg) {
+                    self.audio_note = format!("não consegui salvar a config de áudio — {e}");
+                }
             }
             Err(e) => self.cfg_error = e,
         }
@@ -217,6 +343,8 @@ impl RevaanpApp {
         self.engine = None;
         self.last_tap = None;
         self.cfg_info = "áudio desconectado".to_string();
+        // Desconectar é uma escolha: o próximo start não reconecta sozinho.
+        config::clear();
     }
 
     fn do_test(&mut self) {
@@ -497,5 +625,86 @@ impl eframe::App for RevaanpApp {
             View::Config => self.show_config(ctx),
             View::Main => self.show_main(ctx),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BUF: [Option<u32>; 3] = [None, Some(256), Some(512)];
+
+    fn dev(id: &str, rates: &[u32]) -> DeviceDesc {
+        DeviceDesc {
+            id: id.to_string(),
+            display: format!("Dev {id}"),
+            is_default: false,
+            rates: rates.to_vec(),
+            default_rate: rates.first().copied().unwrap_or(44100),
+            summary: String::new(),
+        }
+    }
+
+    fn saved() -> AudioConfig {
+        AudioConfig {
+            in_id: "alsa:hw:1,0".to_string(),
+            in_display: "Dev alsa:hw:1,0".to_string(),
+            in_rate: 48000,
+            out_id: "alsa:hw:0,0".to_string(),
+            out_display: "Dev alsa:hw:0,0".to_string(),
+            out_rate: 44100,
+            buffer: Some(256),
+        }
+    }
+
+    fn cur() -> Resolved {
+        Resolved {
+            in_sel: 0,
+            in_rate: 0,
+            out_sel: 0,
+            out_rate: 0,
+            buf_sel: 0,
+            faltando: Vec::new(),
+        }
+    }
+
+    /// Config salva casa por id e por taxa — não por posição na lista.
+    #[test]
+    fn resolve_casa_por_id_e_taxa() {
+        let ins = [dev("alsa:hw:1,0", &[44100, 48000])];
+        let outs = [
+            dev("alsa:hw:9,9", &[44100]),
+            dev("alsa:hw:0,0", &[44100, 48000]),
+        ];
+        let r = resolve_saved(&saved(), &ins, &outs, &BUF, &cur());
+        assert_eq!((r.in_sel, r.in_rate), (0, 1));
+        assert_eq!((r.out_sel, r.out_rate), (1, 0));
+        assert_eq!(r.buf_sel, 1);
+        assert!(r.faltando.is_empty());
+    }
+
+    /// Device sumido ou taxa extinta viram aviso (e a tela de config abre).
+    #[test]
+    fn resolve_avisa_device_e_taxa_que_sumiram() {
+        let ins = [dev("placa-nova", &[48000])];
+        let outs = [dev("alsa:hw:0,0", &[48000])];
+        let r = resolve_saved(&saved(), &ins, &outs, &BUF, &cur());
+        // A saída existe, mas 44100 Hz não: mantém o índice atual.
+        assert_eq!((r.out_sel, r.out_rate), (0, 0));
+        assert_eq!(r.faltando.len(), 2, "{:?}", r.faltando);
+        assert!(r.faltando.iter().any(|f| f.contains("entrada")));
+        assert!(r.faltando.iter().any(|f| f.contains("44100")));
+    }
+
+    /// Buffer desconhecido não impede reconectar: cai no "Padrão".
+    #[test]
+    fn resolve_buffer_desconhecido_cai_no_padrao() {
+        let mut s = saved();
+        s.buffer = Some(64);
+        let ins = [dev("alsa:hw:1,0", &[48000])];
+        let outs = [dev("alsa:hw:0,0", &[44100])];
+        let r = resolve_saved(&s, &ins, &outs, &BUF, &cur());
+        assert_eq!(r.buf_sel, 0);
+        assert!(r.faltando.is_empty());
     }
 }

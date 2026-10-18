@@ -1,13 +1,15 @@
 //! Revaanp standalone: rig de guitarra (amX + IR + efeitos) com áudio ao vivo.
 //!
 //! Uso:
-//! - `revaanp` abre a tela de config de áudio e depois o rig;
+//! - `revaanp` reconecta o áudio da última sessão (ou abre a tela de config, se
+//!   ainda não houver nenhuma) e abre o rig;
 //! - `revaanp --list-devices` lista hosts/dispositivos/taxas e sai;
 //! - `revaanp --smoke-test [ms]` conecta o padrão, toca o tom de teste e
 //!   relata contadores (diagnóstico sem janela).
 
 mod app;
 mod audio;
+mod config;
 
 fn main() {
     let mut args = std::env::args().skip(1);
