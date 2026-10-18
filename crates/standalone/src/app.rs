@@ -455,7 +455,12 @@ impl RevaanpApp {
                         let t = e.shared.clock.load(Ordering::Relaxed) as f64 / ENGINE_SR as f64;
                         let drop = e.shared.in_dropped.load(Ordering::Relaxed);
                         let hold = e.shared.in_held.load(Ordering::Relaxed);
-                        ui.label(format!("t={t:.1}s · perdas in:{drop}/{hold}"));
+                        let resync = e.shared.in_resync.load(Ordering::Relaxed);
+                        let depth = e.shared.in_depth.load(Ordering::Relaxed);
+                        let lat = depth as f64 * 1000.0 / e.in_rate.max(1) as f64;
+                        ui.label(format!(
+                            "t={t:.1}s · anel {lat:.1}ms · perdas in:{drop}/{hold} · resync:{resync}"
+                        ));
                     }
                 });
                 if !self.audio_note.is_empty() {

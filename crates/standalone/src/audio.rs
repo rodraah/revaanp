@@ -205,6 +205,10 @@ pub struct Shared {
     pub in_dropped: AtomicU64,
     /// Quadros do motor gerados sem dados novos na entrada.
     pub in_held: AtomicU64,
+    /// Quadros descartados para ressincronizar a latência (pós-overrun).
+    pub in_resync: AtomicU64,
+    /// Profundidade do anel (quadros de entrada) na última callback de saída.
+    pub in_depth: AtomicU64,
     /// Primeiro erro de stream desde a última leitura da UI. Disputado só pelo
     /// callback de erro (raro, `try_lock`) e pela UI (leitura esporádica).
     pub stream_error: Mutex<Option<String>>,
@@ -267,6 +271,57 @@ impl FrameRing {
 
     fn is_empty(&self) -> bool {
         self.head.load(Ordering::Relaxed) == self.tail.load(Ordering::Relaxed)
+    }
+
+    /// Quadros disponíveis (consumidor lê; valor aproximado).
+    fn len(&self) -> usize {
+        let h = self.head.load(Ordering::Relaxed);
+        let t = self.tail.load(Ordering::Acquire);
+        t.wrapping_sub(h)
+    }
+
+    /// Consumidor: descarta até `n` quadros sem processar (ressincronização de
+    /// latência). Devolve quantos foram de fato descartados.
+    fn skip(&self, n: usize) -> usize {
+        let h = self.head.load(Ordering::Relaxed);
+        let t = self.tail.load(Ordering::Acquire);
+        let n = n.min(t.wrapping_sub(h));
+        if n > 0 {
+            self.head.store(h.wrapping_add(n), Ordering::Release);
+        }
+        n
+    }
+}
+
+/// Alvo da profundidade do anel, em blocos de saída (o mínimo que a callback
+/// consome; é também a latência mínima segura).
+const RING_TARGET: f64 = 1.0;
+
+/// Folga tolerada acima do alvo (fração do bloco) sem contar como backlog.
+const RING_SLACK: f64 = 0.5;
+
+/// Persistência mínima do backlog para descartar, em quadros do motor (~2 s).
+/// Jitter de um device pode durar centenas de ms; um overrun de saída, para
+/// sempre. É essa diferença que separa um do outro.
+const RING_OVER_FRAMES: f64 = 2.0 * 44100.0;
+
+/// Ajuste fino máximo do passo de entrada: 0,1% ≈ 1,7 cent (inaudível),
+/// suficiente para corrigir 1 bloco em ~5 s sem clique.
+const RING_STEER: f64 = 0.001;
+
+/// Um passo do controle de fluxo: (backlog acumulado, quadros a descartar).
+/// `depth`/`target` em quadros de entrada; `engine_frames` é a duração desta
+/// callback em quadros do motor.
+fn ring_step(depth: f64, target: f64, over: f64, engine_frames: f64) -> (f64, usize) {
+    let over = if depth > target * (1.0 + RING_SLACK) {
+        over + engine_frames
+    } else {
+        0.0
+    };
+    if over >= RING_OVER_FRAMES {
+        (0.0, (depth - target) as usize)
+    } else {
+        (over, 0)
     }
 }
 
@@ -477,8 +532,10 @@ struct EngineState {
     chain: Chain,
     last_l: f32,
     last_r: f32,
-    // Reamostrador entrada (device -> motor).
+    // Reamostrador entrada (device -> motor). `in_step_base` é o passo nominal;
+    // `in_step` é ajustado ±0,1% pelo controle de fluxo do anel.
     in_step: f64,
+    in_step_base: f64,
     in_phase: f64,
     in_prev_l: f32,
     in_prev_r: f32,
@@ -494,6 +551,8 @@ struct EngineState {
     // Tom de teste: quadros do motor restantes + fase.
     test_left: u64,
     test_phase: f64,
+    // Controle de fluxo do anel de entrada.
+    ring_over: f64,
 }
 
 impl EngineState {
@@ -505,6 +564,7 @@ impl EngineState {
             last_l: 0.0,
             last_r: 0.0,
             in_step: in_rate as f64 / MOTOR_SR,
+            in_step_base: in_rate as f64 / MOTOR_SR,
             in_phase: 0.0,
             in_prev_l: 0.0,
             in_prev_r: 0.0,
@@ -518,6 +578,31 @@ impl EngineState {
             out_cur_r: 0.0,
             test_left: 0,
             test_phase: 0.0,
+            ring_over: 0.0,
+        }
+    }
+
+    /// Controle de fluxo do anel, alvo ~1 bloco de saída. Sem isto, um overrun
+    /// de saída deixa quadros sobrando e a latência sobe — e nunca volta.
+    ///
+    /// Descarte só com backlog *persistente* (~2 s), que é o que distingue um
+    /// overrun de um pico de jitter do device. O resto é corrigido a ±0,1% no
+    /// passo de entrada, sem clique.
+    fn ring_control(&mut self, ring: &FrameRing, shared: &Shared, frames: usize) {
+        let target = (frames as f64 * RING_TARGET * self.in_step_base * self.out_step).max(32.0);
+        let depth = ring.len() as f64;
+        shared.in_depth.store(depth as u64, Ordering::Relaxed);
+
+        let engine_frames = frames as f64 * self.out_step;
+        let (over, skip) = ring_step(depth, target, self.ring_over, engine_frames);
+        self.ring_over = over;
+        if skip > 0 {
+            let n = ring.skip(skip);
+            shared.in_resync.fetch_add(n as u64, Ordering::Relaxed);
+            self.in_step = self.in_step_base;
+        } else {
+            let err = ((depth - target) / target).clamp(-1.0, 1.0);
+            self.in_step = self.in_step_base * (1.0 + err * RING_STEER);
         }
     }
 
@@ -629,6 +714,12 @@ fn run_output<T>(
         while let Some(c) = pending.pop_front() {
             st.apply_cmd(c);
         }
+    }
+    // Controle de fluxo do anel: alvo ~1 bloco. Sem isto, um overrun de saída
+    // deixa quadros sobrando e a latência sobe — e nunca volta.
+    let frames = data.len() / channels.max(1);
+    if frames > 0 {
+        st.ring_control(ring, shared, frames);
     }
     let silence = || T::from_sample(0.0);
     for frame in data.chunks_mut(channels.max(1)) {
@@ -878,9 +969,12 @@ pub fn connect(
         clock: AtomicU64::new(0),
         in_dropped: AtomicU64::new(0),
         in_held: AtomicU64::new(0),
+        in_resync: AtomicU64::new(0),
+        in_depth: AtomicU64::new(0),
         stream_error: Mutex::new(None),
     });
-    // ~1 s de áudio de entrada; cheio => descarta o quadro novo.
+    // Capacidade de 1 s de entrada: folga p/ rajadas; o alvo real (~1 bloco) é
+    // mantido pelo controle de fluxo no callback de saída (cheio => descarta).
     let ring = Arc::new(FrameRing::with_capacity(in_rate as usize));
     let cmds = Arc::new(CmdQueue::new());
     let out_stream = build_output(
@@ -1072,14 +1166,39 @@ pub fn smoke_test(millis: u64) -> i32 {
             }
             // Tom de teste pelo motor p/ exercitar também a saída.
             h.beep();
-            std::thread::sleep(std::time::Duration::from_millis(millis));
+            // `REVAANP_DBG_RING=1` mostra a profundidade do anel (latência) e os
+            // eventos de hold/resync a cada 200 ms.
+            let t0 = std::time::Instant::now();
+            let dbg = std::env::var("REVAANP_DBG_RING").is_ok();
+            let (mut last_hold, mut last_resync) = (0u64, 0u64);
+            while t0.elapsed() < std::time::Duration::from_millis(millis) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                if dbg {
+                    let s = &h.shared;
+                    let d = s.in_depth.load(Ordering::Relaxed);
+                    let hd = s.in_held.load(Ordering::Relaxed);
+                    let rs = s.in_resync.load(Ordering::Relaxed);
+                    println!(
+                        "  t={:4.1}s anel={:5.1}ms hold=+{} resync=+{}",
+                        t0.elapsed().as_secs_f64(),
+                        d as f64 * 1000.0 / h.in_rate.max(1) as f64,
+                        hd - last_hold,
+                        rs - last_resync
+                    );
+                    last_hold = hd;
+                    last_resync = rs;
+                }
+            }
             let s = &h.shared;
+            let depth = s.in_depth.load(Ordering::Relaxed);
             println!(
-                "smoke: clock={} quadros ({:.1} s) in_drop={} in_hold={} err={:?}",
+                "smoke: clock={} quadros ({:.1} s) in_drop={} in_hold={} resync={} anel={:.1}ms err={:?}",
                 s.clock.load(Ordering::Relaxed),
                 s.clock.load(Ordering::Relaxed) as f64 / MOTOR_SR,
                 s.in_dropped.load(Ordering::Relaxed),
                 s.in_held.load(Ordering::Relaxed),
+                s.in_resync.load(Ordering::Relaxed),
+                depth as f64 * 1000.0 / h.in_rate.max(1) as f64,
                 s.stream_error.lock().ok().and_then(|e| e.clone()),
             );
             0
@@ -1150,6 +1269,98 @@ mod tests {
         assert!(r.push(7.0, 8.0));
         assert_eq!(r.pop(), Some((7.0, 8.0)));
         assert_eq!(r.pop(), None);
+    }
+
+    #[test]
+    fn ring_len_e_skip() {
+        let r = FrameRing::with_capacity(64);
+        for i in 0..20 {
+            assert!(r.push(i as f32, 0.0));
+        }
+        assert_eq!(r.len(), 20);
+        assert_eq!(r.skip(5), 5);
+        assert_eq!(r.len(), 15);
+        assert_eq!(r.pop(), Some((5.0, 0.0)));
+        // skip maior que o disponível descarta só o que existe.
+        assert_eq!(r.skip(100), 14);
+        assert!(r.is_empty());
+        assert_eq!(r.pop(), None);
+    }
+
+    #[test]
+    fn fluxo_do_anel_mantem_o_bloco() {
+        let t = 256.0;
+        // No alvo: nada a fazer, sem acúmulo.
+        assert_eq!(ring_step(t, t, 0.0, 1.0), (0.0, 0));
+        // Um callback acima do limiar: acumula, mas NÃO descarta (jitter).
+        assert_eq!(ring_step(1.6 * t, t, 0.0, 1.0), (1.0, 0));
+        // Backlog persistiu ~2 s: descarta o excedente e zera o acúmulo.
+        assert_eq!(ring_step(1.6 * t, t, RING_OVER_FRAMES, 1.0), (0.0, 153));
+        // Voltou para dentro da folga: zera o acúmulo (sem falso positivo).
+        assert_eq!(ring_step(1.4 * t, t, 50000.0, 1.0), (0.0, 0));
+        // Backlog de 1 s: descarta tudo menos 1 bloco.
+        assert_eq!(
+            ring_step(44100.0, t, RING_OVER_FRAMES, 1.0),
+            (0.0, 43844)
+        );
+    }
+
+    #[test]
+    fn backlog_persistente_volta_ao_alvo() {
+        // Simula um overrun de saída: a entrada repõe um bloco por callback, mas
+        // sobram 3 blocos parados no anel. O controlador deve devolver ao alvo
+        // (~1 bloco) depois da janela de persistência — e não antes.
+        let sr = 48000u32;
+        let block = 256usize;
+        let mut st = EngineState::new(sr, sr);
+        let shared = new_shared();
+        let ring = FrameRing::with_capacity(sr as usize);
+        for i in 0..3 * block {
+            assert!(ring.push(i as f32, 0.0));
+        }
+        let mut x = 0.0f32;
+        let step = |ring: &FrameRing, x: &mut f32| {
+            for _ in 0..block {
+                assert!(ring.push(*x, 0.0));
+                *x += 1.0;
+            }
+            for _ in 0..block {
+                ring.pop();
+            }
+        };
+        // 1 s: backlog ainda não é persistente o bastante ⇒ não descarta.
+        for _ in 0..(sr as usize / block) {
+            step(&ring, &mut x);
+            st.ring_control(&ring, &shared, block);
+        }
+        assert_eq!(ring.len(), 3 * block, "descartou cedo demais");
+        assert_eq!(shared.in_resync.load(Ordering::Relaxed), 0);
+        // Mais 1,5 s: passou da janela ⇒ devolve o excedente de uma vez.
+        for _ in 0..(3 * sr as usize / (2 * block)) {
+            step(&ring, &mut x);
+            st.ring_control(&ring, &shared, block);
+        }
+        assert_eq!(ring.len(), block, "não voltou ao alvo");
+        assert!(shared.in_resync.load(Ordering::Relaxed) > 0);
+        // Em regime com profundidade no alvo: nenhum descarte novo.
+        let antes = shared.in_resync.load(Ordering::Relaxed);
+        for _ in 0..(sr as usize / block) {
+            step(&ring, &mut x);
+            st.ring_control(&ring, &shared, block);
+        }
+        assert_eq!(shared.in_resync.load(Ordering::Relaxed), antes);
+        assert_eq!(ring.len(), block);
+    }
+
+    fn new_shared() -> Shared {
+        Shared {
+            clock: AtomicU64::new(0),
+            in_dropped: AtomicU64::new(0),
+            in_held: AtomicU64::new(0),
+            in_resync: AtomicU64::new(0),
+            in_depth: AtomicU64::new(0),
+            stream_error: Mutex::new(None),
+        }
     }
 
     #[test]
