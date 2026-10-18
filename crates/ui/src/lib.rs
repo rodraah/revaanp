@@ -100,6 +100,13 @@ impl Rig {
         Self::with_store(store)
     }
 
+    /// `Rig` vazio, sem tocar no diretório de config do usuário. Para testes
+    /// de outros crates (standalone/plugin) que exercitam a sincronia da UI.
+    #[doc(hidden)]
+    pub fn empty_for_tests() -> Self {
+        Self::with_store(PresetStore::empty())
+    }
+
     /// Constrói com um store já pronto (testes usam [`PresetStore::empty`]).
     fn with_store(store: PresetStore) -> Self {
         let current = store.factory.first().cloned().unwrap_or_default();

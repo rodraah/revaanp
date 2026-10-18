@@ -1054,22 +1054,13 @@ impl Plugin for Revaanp {
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
         let rig = self.rig.clone();
-        let last = match rig.lock() {
-            Ok(r) => r.current.clone(),
-            Err(_) => Preset::default(),
-        };
-        let (daw_paths, daw_meta) = match params.daw.read() {
-            Ok(d) => (
-                (d.amp_path.clone(), d.ir_path.clone()),
-                (d.preset_name.clone(), d.favorite),
-            ),
-            Err(_) => ((String::new(), String::new()), (String::new(), false)),
-        };
-        let state = EditorSync {
-            rig,
-            last,
-            daw_paths,
-            daw_meta,
+        // O `Rig` nasce com os defaults; o host restaura o projeto antes de
+        // abrir o editor. Alinha os metadados (amp/IR/preset) com o `DawState`
+        // restaurado JÁ aqui: sem isso a UI publica os defaults por cima do
+        // projeto e o próximo save perde amp/IR/preset.
+        let state = match rig.lock() {
+            Ok(mut r) => EditorSync::open(&params, &mut r),
+            Err(_) => EditorSync::new(),
         };
         create_egui_editor(
             self.editor_state.clone(),
@@ -1078,69 +1069,156 @@ impl Plugin for Revaanp {
                 ctx.set_visuals(egui::Visuals::dark());
             },
             move |ctx: &Context, setter: &ParamSetter, state: &mut EditorSync| {
-                let Ok(mut rig) = state.rig.lock() else {
+                let Ok(mut rig) = rig.lock() else {
                     return;
                 };
+                // O host pode restaurar/trocar o estado com o editor já aberto
+                // (load do projeto, recall de preset, duplicar track). Alinha
+                // metadados E knobs antes de desenhar.
+                state.before_ui(&params, &mut rig);
                 revaanp_ui::show(ctx, &mut rig);
-                if rig.current != state.last {
+                if state.knobs_from_ui(&rig) {
                     push_to_params(&params, setter, &rig.current);
-                    state.last = rig.current.clone();
                 } else {
                     pull_to_current(&params, &mut rig.current);
-                    state.last = rig.current.clone();
                 }
-                // Persiste amp/IR p/ o projeto DAW quando paths/nome mudam.
-                // (Só aqui: versiona por evento discreto, nunca por slider.)
-                let cur = &rig.current;
-                if cur.amp_path != state.daw_paths.0
-                    || cur.ir_path != state.daw_paths.1
-                    || cur.name != state.daw_meta.0
-                    || cur.favorite != state.daw_meta.1
-                {
-                    let amp_bytes = if cur.amp_path.is_empty() {
-                        None
-                    } else {
-                        std::fs::read(&cur.amp_path).ok()
-                    };
-                    let ir_taps = if cur.ir_path.is_empty() {
-                        Vec::new()
-                    } else {
-                        revaanp_ui::wav_mono_44100(&cur.ir_path)
-                            .map(|mut t| {
-                                if t.len() > 16384 {
-                                    t.truncate(16384);
-                                }
-                                t
-                            })
-                            .unwrap_or_default()
-                    };
-                    if let Ok(mut d) = params.daw.write() {
-                        d.version = d.version.wrapping_add(1);
-                        d.preset_name = cur.name.clone();
-                        d.favorite = cur.favorite;
-                        d.amp_path = cur.amp_path.clone();
-                        d.amp_ext = ext_of(&cur.amp_path);
-                        d.amp_label = rig.amp_label.clone();
-                        d.amp_bytes = amp_bytes;
-                        d.ir_path = cur.ir_path.clone();
-                        d.ir_label = rig.ir_label.clone();
-                        d.ir_taps = ir_taps;
-                    }
-                    state.daw_paths = (cur.amp_path.clone(), cur.ir_path.clone());
-                    state.daw_meta = (cur.name.clone(), cur.favorite);
-                }
+                state.after_ui(&params, &mut rig);
             },
         )
     }
 }
 
-/// Estado do editor (vive na thread da UI): Rig compartilhado + snapshot
-/// para detectar edição + último estado persistido.
+/// Estado do editor (vive na thread da UI): snapshot do `Rig` p/ detectar
+/// edição da UI e último estado de metadados espelhado do [`DawState`].
 struct EditorSync {
-    rig: Arc<Mutex<revaanp_ui::Rig>>,
     last: Preset,
     daw_paths: (String, String),
     daw_meta: (String, bool),
+    /// Versão do [`DawState`] já espelhada no `Rig` (`None` = nunca).
+    daw_version: Option<u64>,
+}
+
+impl EditorSync {
+    fn new() -> Self {
+        Self {
+            last: Preset::default(),
+            daw_paths: (String::new(), String::new()),
+            daw_meta: (String::new(), false),
+            daw_version: None,
+        }
+    }
+
+    /// Abertura do editor: alinha com o projeto restaurado e tira o snapshot.
+    fn open(params: &RevaanpParams, rig: &mut revaanp_ui::Rig) -> Self {
+        let mut s = Self::new();
+        s.before_ui(params, rig);
+        s
+    }
+
+    /// Antes de desenhar: alinha o `Rig` com o projeto restaurado pelo host.
+    /// Quando o host (re)carrega um estado, os params mandam nos knobs — puxa
+    /// na hora, para o quadro não publicar os valores velhos da UI por cima do
+    /// que ele acabou de restaurar (era o que zerava os knobs da track
+    /// duplicada no Reaper, mantendo amp/IR no estado persistido).
+    fn before_ui(&mut self, params: &RevaanpParams, rig: &mut revaanp_ui::Rig) {
+        if self.align_meta(params, rig) {
+            pull_to_current(params, &mut rig.current);
+        }
+        self.last = rig.current.clone();
+    }
+
+    /// Depois de desenhar: snapshot p/ o quadro seguinte e metadados do
+    /// projeto (nome/favorito/paths do amp e da IR) quando mudam.
+    fn after_ui(&mut self, params: &RevaanpParams, rig: &mut revaanp_ui::Rig) {
+        self.last = rig.current.clone();
+        self.persist_meta(params, rig);
+    }
+
+    /// A UI mexeu em algum knob desde o quadro anterior? Só conta o que viaja
+    /// em params; metadado é tratado por `persist_meta` (e o host manda nele).
+    fn knobs_from_ui(&self, rig: &revaanp_ui::Rig) -> bool {
+        !rig.current.same_knobs(&self.last)
+    }
+
+    /// Metadados do [`DawState`] -> `Rig` (project load ou recall do host).
+    /// Só age quando a versão muda, para não desfazer edição da própria UI.
+    /// Devolve `true` quando alinhou (o host restaurou um estado novo).
+    fn align_meta(&mut self, params: &RevaanpParams, rig: &mut revaanp_ui::Rig) -> bool {
+        let Ok(daw) = params.daw.read() else {
+            return false;
+        };
+        if self.daw_version == Some(daw.version) {
+            return false;
+        }
+        // Nome/labels vazios não apagam o que a UI mostra (projeto novo).
+        if !daw.preset_name.is_empty() && rig.current.name != daw.preset_name {
+            rig.current.name = daw.preset_name.clone();
+        }
+        rig.current.favorite = daw.favorite;
+        if rig.current.amp_path != daw.amp_path {
+            rig.current.amp_path = daw.amp_path.clone();
+        }
+        if rig.current.ir_path != daw.ir_path {
+            rig.current.ir_path = daw.ir_path.clone();
+        }
+        if !daw.amp_label.is_empty() && rig.amp_label != daw.amp_label {
+            rig.amp_label = daw.amp_label.clone();
+        }
+        if !daw.ir_label.is_empty() && rig.ir_label != daw.ir_label {
+            rig.ir_label = daw.ir_label.clone();
+        }
+        // Snapshot = o que a UI já reflete: só edição real persiste depois.
+        self.daw_paths = (rig.current.amp_path.clone(), rig.current.ir_path.clone());
+        self.daw_meta = (rig.current.name.clone(), rig.current.favorite);
+        self.daw_version = Some(daw.version);
+        true
+    }
+
+    /// `Rig` -> [`DawState`] quando nome/paths/favorito mudam. Versiona por
+    /// evento discreto (nunca por slider); o áudio aplica quando a versão muda.
+    fn persist_meta(&mut self, params: &RevaanpParams, rig: &mut revaanp_ui::Rig) {
+        let cur = &rig.current;
+        if cur.amp_path == self.daw_paths.0
+            && cur.ir_path == self.daw_paths.1
+            && cur.name == self.daw_meta.0
+            && cur.favorite == self.daw_meta.1
+        {
+            return;
+        }
+        // Blob (amXData/cru) e taps p/ recall quando os arquivos sumirem.
+        let amp_bytes = if cur.amp_path.is_empty() {
+            None
+        } else {
+            std::fs::read(&cur.amp_path).ok()
+        };
+        let ir_taps = if cur.ir_path.is_empty() {
+            Vec::new()
+        } else {
+            revaanp_ui::wav_mono_44100(&cur.ir_path)
+                .map(|mut t| {
+                    if t.len() > 16384 {
+                        t.truncate(16384);
+                    }
+                    t
+                })
+                .unwrap_or_default()
+        };
+        if let Ok(mut d) = params.daw.write() {
+            d.version = d.version.wrapping_add(1);
+            d.preset_name = cur.name.clone();
+            d.favorite = cur.favorite;
+            d.amp_path = cur.amp_path.clone();
+            d.amp_ext = ext_of(&cur.amp_path);
+            d.amp_label = rig.amp_label.clone();
+            d.amp_bytes = amp_bytes;
+            d.ir_path = cur.ir_path.clone();
+            d.ir_label = rig.ir_label.clone();
+            d.ir_taps = ir_taps;
+            self.daw_version = Some(d.version);
+        }
+        self.daw_paths = (cur.amp_path.clone(), cur.ir_path.clone());
+        self.daw_meta = (cur.name.clone(), cur.favorite);
+    }
 }
 
 /// Igualdade com tolerância (evita republicar ruído de ida-e-volta
@@ -1354,6 +1432,172 @@ mod tests {
         assert!(io.enabled);
         io.configure(44100.0, 1024);
         assert!(!io.enabled);
+    }
+
+    /// Estado de projeto restaurado pelo host (params + `DawState`).
+    fn daw_de_projeto() -> (RevaanpParams, EditorSync, revaanp_ui::Rig) {
+        let params = RevaanpParams::default();
+        {
+            let mut d = params.daw.write().unwrap();
+            d.version = 7;
+            d.preset_name = "Lead".into();
+            d.favorite = true;
+            d.amp_path = "/tmp/revaanp-x.am3".into();
+            d.amp_ext = "am3".into();
+            d.amp_label = "x.am3".into();
+            d.ir_path = "/tmp/revaanp-y.wav".into();
+            d.ir_label = "y.wav".into();
+            d.amp_bytes = Some(vec![1, 2, 3]);
+            d.ir_taps = vec![0.1, 0.2, 0.3];
+        }
+        // `Rig` cru, como num projeto recém-carregado sem áudio processado.
+        let mut rig = revaanp_ui::Rig::empty_for_tests();
+        let sync = EditorSync::open(&params, &mut rig);
+        (params, sync, rig)
+    }
+
+    /// Regressão: abrir o editor depois do host restaurar o projeto não pode
+    /// publicar os defaults da UI por cima do amp/IR/preset salvos.
+    #[test]
+    fn editor_aberto_apos_load_preserva_amp_ir_do_projeto() {
+        let (params, mut sync, mut rig) = daw_de_projeto();
+        assert_eq!(rig.current.amp_path, "/tmp/revaanp-x.am3");
+        assert_eq!(rig.current.ir_path, "/tmp/revaanp-y.wav");
+        assert_eq!(rig.current.name, "Lead");
+        assert!(rig.current.favorite);
+
+        // Frame sem edição da UI: puxa params e não reescreve o projeto.
+        pull_to_current(&params, &mut rig.current);
+        sync.after_ui(&params, &mut rig);
+
+        let d = params.daw.read().unwrap();
+        assert_eq!(d.version, 7, "sem edição da UI, a versão não muda");
+        assert_eq!(d.amp_path, "/tmp/revaanp-x.am3");
+        assert_eq!(d.ir_path, "/tmp/revaanp-y.wav");
+        assert_eq!(d.preset_name, "Lead");
+        assert_eq!(d.amp_bytes.as_deref(), Some(&[1u8, 2, 3][..]));
+        drop(d);
+        // O pull de params preserva os metadados.
+        assert_eq!(rig.current.amp_path, "/tmp/revaanp-x.am3");
+        assert_eq!(rig.current.name, "Lead");
+    }
+
+    /// Recall do host com o editor já aberto: metadados novos entram no `Rig`
+    /// e a UI não devolve os antigos.
+    #[test]
+    fn recall_do_host_com_editor_aberto_chega_no_rig() {
+        let (params, mut sync, mut rig) = daw_de_projeto();
+        {
+            let mut d = params.daw.write().unwrap();
+            d.version += 1;
+            d.preset_name = "Clean".into();
+            d.amp_path = "/tmp/revaanp-z.am3".into();
+            d.ir_path.clear();
+            d.ir_taps.clear();
+        }
+        sync.before_ui(&params, &mut rig);
+        assert_eq!(rig.current.name, "Clean");
+        assert_eq!(rig.current.amp_path, "/tmp/revaanp-z.am3");
+        assert!(rig.current.ir_path.is_empty());
+        // Frame: sem edição da UI nada é republicado.
+        assert!(!sync.knobs_from_ui(&rig));
+        pull_to_current(&params, &mut rig.current);
+        sync.after_ui(&params, &mut rig);
+        let d = params.daw.read().unwrap();
+        assert_eq!(d.version, 8);
+        assert_eq!(d.amp_path, "/tmp/revaanp-z.am3");
+        assert_eq!(d.preset_name, "Clean");
+    }
+
+    /// Regressão (Reaper: duplicar a track zerava os knobs e mantinha o
+    /// amp/IR): alinhar metadado do projeto não pode contar como edição de
+    /// knob, senão o quadro publica os valores velhos da UI por cima do que o
+    /// host restaurou.
+    #[test]
+    fn metadado_do_host_nao_conta_como_edicao_de_knob() {
+        let (params, mut sync, mut rig) = daw_de_projeto();
+        pull_to_current(&params, &mut rig.current);
+        sync.last = rig.current.clone();
+
+        // Host restaura outro estado, com o editor aberto: só o metadado muda
+        // (o `Rig` fica com os knobs do quadro anterior, como no instante em
+        // que o Reaper duplica a track).
+        {
+            let mut d = params.daw.write().unwrap();
+            d.version += 1;
+            d.preset_name = "Duplicada".into();
+            d.amp_path = "/tmp/revaanp-d.am3".into();
+        }
+        assert!(sync.align_meta(&params, &mut rig), "restore detectado");
+        assert_eq!(rig.current.amp_path, "/tmp/revaanp-d.am3");
+        assert!(
+            !sync.knobs_from_ui(&rig),
+            "metadado do projeto não é edição de knob"
+        );
+    }
+
+    /// Restore do host com o editor aberto: os knobs velhos da UI não podem
+    /// voltar para os params (era o que zerava a track duplicada no Reaper).
+    #[test]
+    fn restore_do_host_nao_devolve_knobs_velhos_da_ui() {
+        let (params, mut sync, mut rig) = daw_de_projeto();
+        // A UI estava com valores que o host vai substituir (como no instante
+        // em que o Reaper restaura o estado / duplica a track).
+        rig.current.input_db = -12.0;
+        rig.current.cab_on = true;
+        {
+            let mut d = params.daw.write().unwrap();
+            d.version += 1;
+            d.preset_name = "Duplicada".into();
+            d.amp_path = "/tmp/revaanp-d.am3".into();
+        }
+
+        sync.before_ui(&params, &mut rig);
+        // Knobs voltam a seguir o host e o quadro não publica nada.
+        assert_eq!(
+            rig.current.input_db,
+            params.input_db.value(),
+            "knob do host"
+        );
+        assert_eq!(rig.current.cab_on, params.cab_on.value());
+        assert_eq!(rig.current.name, "Duplicada");
+        assert_eq!(rig.current.amp_path, "/tmp/revaanp-d.am3");
+        assert!(!sync.knobs_from_ui(&rig), "quadro não publica knobs velhos");
+        sync.after_ui(&params, &mut rig);
+
+        // Os params restaurados ficaram intactos e o projeto também.
+        assert_eq!(params.input_db.value(), 0.0);
+        assert!(!params.cab_on.value());
+        let d = params.daw.read().unwrap();
+        assert_eq!(d.version, 8, "sem edição da UI, nada a persistir");
+        assert_eq!(d.amp_path, "/tmp/revaanp-d.am3");
+        assert_eq!(d.preset_name, "Duplicada");
+    }
+
+    /// Edição da UI (knob) tem que seguir sendo publicada nos params.
+    #[test]
+    fn edicao_de_knob_da_ui_publica_nos_params() {
+        let (_params, sync, mut rig) = daw_de_projeto();
+        assert!(!sync.knobs_from_ui(&rig));
+        rig.current.input_db = 4.5;
+        assert!(sync.knobs_from_ui(&rig), "edição de knob da UI é detectada");
+    }
+
+    /// Edição da UI (carregar amp) precisa versionar e persistir no projeto.
+    #[test]
+    fn edicao_da_ui_persiste_amp_no_projeto() {
+        let (params, mut sync, mut rig) = daw_de_projeto();
+        rig.current.amp_path = "/nao/existe.am7".into();
+        sync.persist_meta(&params, &mut rig);
+        let d = params.daw.read().unwrap();
+        assert_eq!(d.version, 8);
+        assert_eq!(d.amp_path, "/nao/existe.am7");
+        assert_eq!(d.amp_ext, "am7");
+        assert!(d.amp_bytes.is_none(), "arquivo ausente: só o path");
+        // Sem novas edições, o frame seguinte não versiona de novo.
+        drop(d);
+        sync.persist_meta(&params, &mut rig);
+        assert_eq!(params.daw.read().unwrap().version, 8);
     }
 }
 

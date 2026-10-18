@@ -287,6 +287,27 @@ impl Preset {
             },
         ]
     }
+
+    /// Igualdade apenas dos campos espelhados nos params do host (knobs).
+    /// O resto (`version`/`name`/`favorite`/paths de amp/IR) é metadado do
+    /// projeto, que vive no estado persistido e não pode influenciar a
+    /// decisão "a UI mandou" do editor: alinhar metadado não é editar knob.
+    pub fn same_knobs(&self, other: &Self) -> bool {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        a.strip_meta();
+        b.strip_meta();
+        a == b
+    }
+
+    /// Zera o metadado (o que não viaja em params) para comparação de knobs.
+    fn strip_meta(&mut self) {
+        self.version = 0;
+        self.name.clear();
+        self.favorite = false;
+        self.amp_path.clear();
+        self.ir_path.clear();
+    }
 }
 
 fn sanitize_name(name: &str) -> String {

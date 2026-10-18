@@ -71,12 +71,61 @@ fn probe(label: &str, bundle: &str, sr: f64, declared: usize, block: usize, secs
     thdn
 }
 
+/// Estado do projeto: o que o DAW salva ao fechar (`save_state`) tem que voltar
+/// (`load_state`) — os params nih e o campo `#[persist]` com amp/IR/preset.
+fn check_state(bundle: &str) {
+    let mut a = simple::load_plugin_with_settings(bundle, 44100.0, 512).expect("load A");
+    let params = a.get_parameters().expect("get_parameters");
+    let alvos: Vec<(u32, String, f64)> = params
+        .iter()
+        .filter(|p| {
+            p.name == "Input" || p.name == "Output" || p.name == "Amp gain" || p.name == "Stereo"
+        })
+        .map(|p| {
+            (
+                p.id,
+                p.name.clone(),
+                if p.name == "Stereo" { 0.0 } else { 0.85 },
+            )
+        })
+        .collect();
+    assert!(alvos.len() >= 3, "params do smoke test não encontrados");
+    for (id, _, v) in &alvos {
+        a.set_parameter(*id, *v).expect("set_parameter");
+    }
+
+    let state = a.save_state().expect("save_state");
+    assert!(
+        state
+            .windows(b"reva_state".len())
+            .any(|w| w == b"reva_state"),
+        "estado salvo sem o campo persistido (amp/IR/preset)"
+    );
+
+    let mut b = simple::load_plugin_with_settings(bundle, 44100.0, 512).expect("load B");
+    b.load_state(&state).expect("load_state");
+    for (id, name, want) in &alvos {
+        let got = b.get_parameter(*id).expect("get_parameter");
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{name}: salvo {want:.4}, reaberto {got:.4}"
+        );
+    }
+    println!(
+        "estado                             {} params salvos/restaurados ({} bytes)",
+        alvos.len(),
+        state.len()
+    );
+}
+
 fn main() {
     let bundle = std::env::args()
         .nth(1)
         .expect("uso: host_smoke <bundle.vst3>");
     let info = simple::get_plugin_info(&bundle).expect("get_plugin_info");
     println!("plugin: {} | vendor: {}", info.name, info.vendor);
+
+    check_state(&bundle);
 
     // 1) Taxas variadas com o bloco declarado = usado (caso normal do host).
     let mut pior = 0.0f32;
@@ -88,7 +137,14 @@ fn main() {
     //    motor reamostrado o scratch precisa acompanhar.
     let mut pior_grande = 0.0f32;
     for &(declared, block) in &[(64usize, 1024usize), (1, 512), (512, 2048)] {
-        pior_grande = pior_grande.max(probe("bloco grande", &bundle, 48000.0, declared, block, 1.0));
+        pior_grande = pior_grande.max(probe(
+            "bloco grande",
+            &bundle,
+            48000.0,
+            declared,
+            block,
+            1.0,
+        ));
     }
 
     println!(
@@ -96,7 +152,11 @@ fn main() {
         pior * 100.0,
         pior_grande * 100.0
     );
-    assert!(pior < 0.05, "ruído em alguma taxa: thd+n={:.1}%", pior * 100.0);
+    assert!(
+        pior < 0.05,
+        "ruído em alguma taxa: thd+n={:.1}%",
+        pior * 100.0
+    );
     assert!(
         pior_grande < 0.05,
         "ruído com bloco maior que o declarado: thd+n={:.1}%",
