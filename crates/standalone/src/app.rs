@@ -30,7 +30,11 @@ pub fn run() {
     if let Err(e) = eframe::run_native(
         "Revaanp",
         options,
-        Box::new(|_cc| Ok(Box::new(RevaanpApp::new()) as Box<dyn eframe::App>)),
+        Box::new(|cc| {
+            // Mesma pele do editor do plugin (paleta, Plex, espaçamento).
+            revaanp_ui::style::install(&cc.egui_ctx);
+            Ok(Box::new(RevaanpApp::new()) as Box<dyn eframe::App>)
+        }),
     ) {
         eprintln!("revaanp: falha ao abrir a janela: {e}");
     }
@@ -610,6 +614,9 @@ impl RevaanpApp {
 
 impl eframe::App for RevaanpApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // O eframe reaplica o tema do sistema; o estilo do app é reafirmado
+        // todo frame (as fontes entram uma vez só, ver `revaanp_ui::style`).
+        revaanp_ui::style::install(ctx);
         if self
             .test
             .as_ref()

@@ -1066,7 +1066,8 @@ impl Plugin for Revaanp {
             self.editor_state.clone(),
             state,
             move |ctx: &Context, _state: &mut EditorSync| {
-                ctx.set_visuals(egui::Visuals::dark());
+                // Mesma pele do standalone (paleta, Plex, espaçamento).
+                revaanp_ui::style::install(ctx);
             },
             move |ctx: &Context, setter: &ParamSetter, state: &mut EditorSync| {
                 let Ok(mut rig) = rig.lock() else {

@@ -1,12 +1,19 @@
 //! revaanp-ui: telas egui 0.31 compartilhadas (standalone + editor do plugin).
 //! O host (standalone/plugin) possui um [`Rig`] e chama [`show`] todo frame.
+//!
+//! Estilo visual (paleta, tipografia, espaçamento) fica em [`style`]; os ícones
+//! desenhados, em [`icons`]. Ver `docs/UI.md`.
 use egui::{Context, Ui};
+use icons::{Icon, IconButton};
 use revaanp_dsp::{Chain, Gen, Model};
 use revaanp_preset::{Preset, PresetStore};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+
+pub mod icons;
+pub mod style;
 
 fn cv_room(s: revaanp_preset::RoomSize) -> revaanp_dsp::RoomSize {
     match s {
@@ -467,7 +474,7 @@ pub const AMP_EXTS: &[&str] = &[
     "am4Data", "am5Data",
 ];
 
-/// Extensões de IR aceitas (filtro do seletor e navegação `⏮/⏭`).
+/// Extensões de IR aceitas (filtro do seletor e navegação por `Icon::Anterior`/`Icon::Proximo`).
 pub const IR_EXTS: &[&str] = &["wav", "aif", "aiff", "flac"];
 
 /// Geração de um blob cru (sem header) pela extensão, ignorando caixa e o
@@ -511,6 +518,19 @@ mod tests {
         for e in ["am3data", "am3Data", "am4Data", "am2Data", "am5Data", "am3"] {
             assert!(AMP_EXTS.contains(&e), "faltando extensão {e}");
         }
+    }
+
+    /// O host (standalone/plugin) pode não instalar o estilo; `show` garante.
+    #[test]
+    fn show_instala_o_estilo_do_app() {
+        let ctx = Context::default();
+        let mut r = Rig::empty_for_tests();
+        let _ = ctx.run(Default::default(), |ctx| show(ctx, &mut r));
+        assert_eq!(ctx.style().visuals.panel_fill, style::CHASSI);
+        assert_eq!(
+            ctx.style().text_styles[&egui::TextStyle::Heading].size,
+            style::TAM_TITULO
+        );
     }
 
     /// Rig sem tocar no diretório de config do usuário.
@@ -676,11 +696,11 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
     let busy = r.picking();
     ui.horizontal(|ui| {
         ui.label(format!("Arquivo: {}", r.amp_label));
-        if ui.button("⏮").clicked() {
+        if ui.add(IconButton::new(Icon::Anterior)).clicked() {
             r.push_undo();
             r.browse_amp(-1);
         }
-        if ui.button("⏭").clicked() {
+        if ui.add(IconButton::new(Icon::Proximo)).clicked() {
             r.push_undo();
             r.browse_amp(1);
         }
@@ -720,11 +740,11 @@ fn screen_cab(ui: &mut Ui, r: &mut Rig) {
     let busy = r.picking();
     ui.horizontal(|ui| {
         ui.label(format!("IR: {}", r.ir_label));
-        if ui.button("⏮").clicked() {
+        if ui.add(IconButton::new(Icon::Anterior)).clicked() {
             r.push_undo();
             r.browse_ir(-1);
         }
-        if ui.button("⏭").clicked() {
+        if ui.add(IconButton::new(Icon::Proximo)).clicked() {
             r.push_undo();
             r.browse_ir(1);
         }
@@ -809,7 +829,7 @@ fn screen_reverb(ui: &mut Ui, r: &mut Rig) {
 
 fn bar_preset(ui: &mut Ui, r: &mut Rig) {
     ui.horizontal(|ui| {
-        if ui.button("⏮").clicked() {
+        if ui.add(IconButton::new(Icon::Anterior)).clicked() {
             step_preset(r, -1);
         }
         // seletor
@@ -830,12 +850,15 @@ fn bar_preset(ui: &mut Ui, r: &mut Rig) {
                 r.apply(&p, false);
             }
         }
-        if ui.button("⏭").clicked() {
+        if ui.add(IconButton::new(Icon::Proximo)).clicked() {
             step_preset(r, 1);
         }
         // favorito
         let fav = r.current.favorite;
-        if ui.selectable_label(fav, "★").clicked() {
+        if ui
+            .add(IconButton::new(Icon::Favorito).marcado(fav))
+            .clicked()
+        {
             r.push_undo();
             r.current.favorite = !fav;
         }
@@ -922,10 +945,10 @@ fn bar_util(ui: &mut Ui, r: &mut Rig) {
             "Processa L e R em vias separadas de amp/IR. O padrão é mono (uma via) — \
              os efeitos de ambiência são sempre estéreo.",
         );
-        if ui.button("⤺").clicked() {
+        if ui.add(IconButton::new(Icon::Desfazer)).clicked() {
             r.undo();
         }
-        if ui.button("⤻").clicked() {
+        if ui.add(IconButton::new(Icon::Refazer)).clicked() {
             r.redo();
         }
         ui.checkbox(&mut r.lock_on, "Lock amp/IR");
@@ -943,6 +966,9 @@ fn bar_util(ui: &mut Ui, r: &mut Rig) {
 
 /// Desenha a UI completa. Chamar todo frame; `changed` indica edição p/ undo.
 pub fn show(ctx: &Context, r: &mut Rig) {
+    // O host pode trocar o estilo do contexto (tema do sistema, load do
+    // projeto); reaplicar aqui garante a mesma cara nos dois hosts.
+    style::install(ctx);
     // Resultado do seletor de arquivos (o diálogo roda em outra thread).
     r.poll_pick();
     if r.picking() {
