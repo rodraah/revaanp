@@ -2,12 +2,13 @@
 
 mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/implementado E testado, adicionar algo aqui quando o usuário pedir alguma correção/feature.
 
-### trabalhando agora:
-
-- UI bonita
 ### a corrigir: 
 
+- PLUGIN (maybe standalone too): The plugin interprets the numbers on the numpad as the arrows as if the numlock was off (but it was on, it works on the system).
 
+### adiado
+
+- revamp da UI
 
 ### a implementar no futuro: 
 
@@ -19,6 +20,7 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 	- Compressor: Poucos comandos, mais focado no uso de guitarra mesmo.
 	- Drive: 4 Controles: Gain, Tone, Volume e Flavour (esse controle vai trocar entre uma característica de um pedal de "drive transparente" - como o JHS Morning Glory, e um drive estilo tube screamer).
 - UI com imagens (AMP, delay/reverb como se fossem pedais e na mesma tela)
+- Tuner
 
 ### a discutir
 
