@@ -36,7 +36,7 @@ Guitar amp with an ANN (amX) engine in pure Rust: native DSP, standalone app (ef
 - **Do not run repo-wide `cargo fmt`** — the code is not rustfmt-clean and you would reformat unrelated files. Format only what you touch, in the local style.
 - There is no CI: none of the above is enforced by automation; the user is the review.
 - Tests **must never** touch `~/.config/com.revaanp/…`: use `Rig::empty_for_tests()` / `PresetStore::empty()` and temporary directories. `Rig::new()`, `PresetStore::new()`, and `RecentStore::new()` read/write the user's config.
-- `rust-version = "1.88"` is the lockfile's real floor (deps such as `image` and `time` require 1.88), not a symbolic number. To lower it, test with the older toolchain and adjust the lock; the code itself already uses `f32::from_bits` in `const` (1.83).
+- `rust-version = "1.89"` is the lockfile's real floor (`uuid` via `zbus` → `rfd` requires 1.89; `image` and `time` require 1.88), not a symbolic number. To lower it, test with the older toolchain and adjust the lock; the code itself already uses `f32::from_bits` in `const` (1.83).
 
 ## Code map
 
