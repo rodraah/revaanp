@@ -186,7 +186,7 @@ fn visuals() -> egui::Visuals {
     let mut v = egui::Visuals::dark();
     v.panel_fill = CHASSI;
     v.window_fill = PLACA;
-    v.window_stroke = Stroke::new(1.0, FIO);
+    v.window_stroke = Stroke::new(1.0_f32, FIO);
     v.window_corner_radius = egui::CornerRadius::same(4);
     v.window_shadow = egui::epaint::Shadow::NONE;
     v.popup_shadow = egui::epaint::Shadow::NONE;
@@ -200,41 +200,41 @@ fn visuals() -> egui::Visuals {
     v.slider_trailing_fill = true;
     // Sem realce azul do tema: seleção é âmbar translúcido.
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(0xF0, 0xA6, 0x3C, 44);
-    v.selection.stroke = Stroke::new(1.0, SINAL);
+    v.selection.stroke = Stroke::new(1.0_f32, SINAL);
 
     let raio = egui::CornerRadius::same(3);
     let widgets = &mut v.widgets;
 
     widgets.noninteractive.bg_fill = PLACA;
     widgets.noninteractive.weak_bg_fill = PLACA;
-    widgets.noninteractive.bg_stroke = Stroke::new(1.0, FIO);
-    widgets.noninteractive.fg_stroke = Stroke::new(1.0, TINTA2);
+    widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, FIO);
+    widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TINTA2);
     widgets.noninteractive.corner_radius = raio;
 
     widgets.inactive.bg_fill = RASGO;
     widgets.inactive.weak_bg_fill = PLACA;
-    widgets.inactive.bg_stroke = Stroke::new(1.0, FIO);
-    widgets.inactive.fg_stroke = Stroke::new(1.0, TINTA);
+    widgets.inactive.bg_stroke = Stroke::new(1.0_f32, FIO);
+    widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TINTA);
     widgets.inactive.corner_radius = raio;
 
     widgets.hovered.bg_fill = PLACA_ALTA;
     widgets.hovered.weak_bg_fill = PLACA_ALTA;
-    widgets.hovered.bg_stroke = Stroke::new(1.0, SINAL);
-    widgets.hovered.fg_stroke = Stroke::new(1.0, TINTA);
+    widgets.hovered.bg_stroke = Stroke::new(1.0_f32, SINAL);
+    widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TINTA);
     widgets.hovered.corner_radius = raio;
     widgets.hovered.expansion = 0.0;
 
     widgets.active.bg_fill = PLACA_ALTA;
     widgets.active.weak_bg_fill = PLACA_ALTA;
-    widgets.active.bg_stroke = Stroke::new(1.0, SINAL);
-    widgets.active.fg_stroke = Stroke::new(1.0, TINTA);
+    widgets.active.bg_stroke = Stroke::new(1.0_f32, SINAL);
+    widgets.active.fg_stroke = Stroke::new(1.0_f32, TINTA);
     widgets.active.corner_radius = raio;
     widgets.active.expansion = 0.0;
 
     widgets.open.bg_fill = PLACA_ALTA;
     widgets.open.weak_bg_fill = PLACA_ALTA;
-    widgets.open.bg_stroke = Stroke::new(1.0, SINAL);
-    widgets.open.fg_stroke = Stroke::new(1.0, TINTA);
+    widgets.open.bg_stroke = Stroke::new(1.0_f32, SINAL);
+    widgets.open.fg_stroke = Stroke::new(1.0_f32, TINTA);
     widgets.open.corner_radius = raio;
 
     v

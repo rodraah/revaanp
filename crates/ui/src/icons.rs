@@ -114,7 +114,7 @@ fn chevron(p: &Painter, c: Pos2, r: f32, cor: Color32, esquerda: bool) {
             pos2(c.x + s * r * 0.5, c.y),
             pos2(c.x - s * r * 0.5, c.y + r * 0.7),
         ],
-        Stroke::new(1.6, cor),
+        Stroke::new(1.6_f32, cor),
     ));
 }
 
@@ -122,7 +122,7 @@ fn chevron(p: &Painter, c: Pos2, r: f32, cor: Color32, esquerda: bool) {
 fn estrela(p: &Painter, c: Pos2, r: f32, cor: Color32, cheia: bool) {
     let ponto = |i: usize| {
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-        let raio = if i % 2 == 0 { r } else { r * 0.45 };
+        let raio = if i.is_multiple_of(2) { r } else { r * 0.45 };
         pos2(c.x + raio * a.cos(), c.y + raio * a.sin())
     };
     if cheia {
@@ -136,7 +136,7 @@ fn estrela(p: &Painter, c: Pos2, r: f32, cor: Color32, cheia: bool) {
     } else {
         let mut pts: Vec<Pos2> = (0..10).map(ponto).collect();
         pts.push(pts[0]);
-        p.add(Shape::line(pts, Stroke::new(1.3, cor)));
+        p.add(Shape::line(pts, Stroke::new(1.3_f32, cor)));
     }
 }
 
@@ -161,7 +161,7 @@ fn retorno(p: &Painter, c: Pos2, r: f32, cor: Color32, desfazer: bool) {
         cor,
         Stroke::NONE,
     ));
-    p.add(Shape::line(arco, Stroke::new(1.6, cor)));
+    p.add(Shape::line(arco, Stroke::new(1.6_f32, cor)));
 }
 
 #[cfg(test)]
