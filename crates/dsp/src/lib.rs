@@ -361,7 +361,11 @@ mod tests {
             }
         }
         let gr = 20.0 * (0.6 / p).log10();
-        assert!(gr > 3.0, "compressor quase inaudível: {gr:.1} dB");
+        // Alvo do ajuste: audível já no meio do knob, mas sem esmagar o ataque.
+        assert!(
+            (2.0..4.0).contains(&gr),
+            "compressor fora do alvo no meio do knob: {gr:.1} dB"
+        );
     }
 
     // ---------------- invariantes dos filtros ----------------

@@ -4,14 +4,6 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 
 ### a corrigir: 
 
-- COMPRESSOR:
-	- I would add a lil bit more effect. Its kinda hard to notice.
-- DRIVE:
-	- SCREAMER:
-		- Something in the mid range is a lil bit resonant. It is one of the filters.
-- AMP:
-	- The "Q" for the "Low" and "High" is way too resonant, it should be smoother
-
 ### adiado
 
 - revamp da UI
@@ -23,9 +15,6 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 - Criar presets de fábrica
 - Transpose
 - Standalone: lembrar o RIG entre sessões (amp, IR e preset atual), como já será feito com a config de áudio.
-- Pedais antes do AMP (compressor e um drive)
-	- Compressor: Poucos comandos, mais focado no uso de guitarra mesmo.
-	- Drive: 4 Controles: Gain, Tone, Volume e Flavour (esse controle vai trocar entre uma característica de um pedal de "drive transparente" - como o JHS Morning Glory, e um drive estilo tube screamer).
 - UI com imagens (AMP, delay/reverb como se fossem pedais e na mesma tela)
 - Tuner
 

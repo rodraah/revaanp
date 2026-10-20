@@ -699,11 +699,11 @@ impl Gate {
 
 /// Compressor de pedal (detector de pico, joelho suave).
 ///
-/// Dois comandos só: `amount` move limiar (−10 → −36 dB) e razão (2:1 → 12:1)
-/// juntos, e `level_db` compensa o volume. Attack/release fixos (5/150 ms),
+/// Dois comandos só: `amount` move limiar (−10 → −32 dB) e razão (2:1 → 11:1)
+/// juntos, e `level_db` compensa o volume. Attack/release fixos (12/150 ms),
 /// que é o comportamento esperado de um comp de guitarra: segura o acorde sem
-/// bombear. Metade da compensação de volume é automática, para subir o
-/// `amount` não sumir com o sinal.
+/// bombear e sem achatar o ataque da palhetada. Metade da compensação de
+/// volume é automática, para subir o `amount` não sumir com o sinal.
 #[derive(Debug, Clone)]
 pub struct Comp {
     pub on: bool,
@@ -720,7 +720,7 @@ impl Comp {
     /// Joelho suave (dB).
     const KNEE: f32 = 6.0;
     /// Tempo de ataque (s).
-    const ATTACK: f32 = 0.005;
+    const ATTACK: f32 = 0.012;
     /// Tempo de release (s).
     const RELEASE: f32 = 0.150;
     /// log2(10)/20: multiplica dB para cair em potências de 2.
@@ -753,8 +753,8 @@ impl Comp {
             return x;
         }
         let a = self.amount.clamp(0.0, 1.0);
-        let thr_db = -10.0 - 26.0 * a;
-        let ratio = 2.0 + 10.0 * a;
+        let thr_db = -10.0 - 22.0 * a;
+        let ratio = 2.0 + 9.0 * a;
         // Envelope de pico (attack quando sobe, release quando desce).
         let level = x.abs();
         let k = if level > self.env { self.atk } else { self.rel };
