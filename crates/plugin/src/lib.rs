@@ -37,8 +37,11 @@ use egui::Context;
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
 use revaanp_dsp::{Chain, Gen, Model, ENGINE_SR};
-use revaanp_dsp::{RoomMode as DspRoomMode, RoomSize as DspRoomSize};
-use revaanp_preset::{Preset, ReverbMode as PresetReverbMode, RoomSize as PresetRoomSize};
+use revaanp_dsp::{Flavour as DspFlavour, RoomMode as DspRoomMode, RoomSize as DspRoomSize};
+use revaanp_preset::{
+    DriveFlavour as PresetFlavour, Preset, ReverbMode as PresetReverbMode,
+    RoomSize as PresetRoomSize,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -149,6 +152,41 @@ pub struct DawState {
 // Params (automação + save nativo do host)
 // ---------------------------------------------------------------------------
 
+/// Enums dos params (automação/save estáveis por `id` explícito).
+/// Caráter do drive (`Flavour`).
+#[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveFlavourParam {
+    #[id = "transparent"]
+    #[name = "Transparent"]
+    Transparent,
+    #[id = "screamer"]
+    #[name = "Screamer"]
+    Screamer,
+}
+
+impl DriveFlavourParam {
+    fn to_dsp(self) -> DspFlavour {
+        match self {
+            Self::Transparent => DspFlavour::Transparent,
+            Self::Screamer => DspFlavour::Screamer,
+        }
+    }
+
+    fn to_preset(self) -> PresetFlavour {
+        match self {
+            Self::Transparent => PresetFlavour::Transparent,
+            Self::Screamer => PresetFlavour::Screamer,
+        }
+    }
+
+    fn from_preset(v: PresetFlavour) -> Self {
+        match v {
+            PresetFlavour::Transparent => Self::Transparent,
+            PresetFlavour::Screamer => Self::Screamer,
+        }
+    }
+}
+
 /// Todos os parâmetros numéricos/bool do [`Preset`] como params nih.
 /// Defaults = preset de fábrica "Clean Direct" (igual ao `Rig::new`).
 #[derive(Params)]
@@ -183,6 +221,24 @@ pub struct RevaanpParams {
     pub amp_gain_db: FloatParam,
     #[id = "amp_level_db"]
     pub amp_level_db: FloatParam,
+
+    #[id = "comp_on"]
+    pub comp_on: BoolParam,
+    #[id = "comp_amount"]
+    pub comp_amount: FloatParam,
+    #[id = "comp_level_db"]
+    pub comp_level_db: FloatParam,
+
+    #[id = "drive_on"]
+    pub drive_on: BoolParam,
+    #[id = "drive_gain"]
+    pub drive_gain: FloatParam,
+    #[id = "drive_tone"]
+    pub drive_tone: FloatParam,
+    #[id = "drive_volume_db"]
+    pub drive_volume_db: FloatParam,
+    #[id = "drive_flavour"]
+    pub drive_flavour: EnumParam<DriveFlavourParam>,
 
     #[id = "low_freq"]
     pub low_freq: FloatParam,
@@ -272,6 +328,14 @@ impl Default for RevaanpParams {
             room_size: EnumParam::new("Room size", RoomSizeParam::Small),
             amp_gain_db: db("Amp gain", 0.0, -24.0, 24.0),
             amp_level_db: db("Amp level", 0.0, -24.0, 12.0),
+            comp_on: BoolParam::new("Comp", false),
+            comp_amount: ratio("C.Amount", 0.35, 1.0),
+            comp_level_db: db("C.Level", 0.0, -10.0, 10.0),
+            drive_on: BoolParam::new("Drive", false),
+            drive_gain: ratio("Dr.Gain", 0.5, 1.0),
+            drive_tone: ratio("Dr.Tone", 0.6, 1.0),
+            drive_volume_db: db("Dr.Volume", 0.0, -24.0, 12.0),
+            drive_flavour: EnumParam::new("Dr.Flavour", DriveFlavourParam::Transparent),
             low_freq: hz("Low freq", 100.0, 40.0, 500.0),
             low_gain: db("Low gain", 0.0, -15.0, 15.0),
             mid_freq: hz("Mid freq", 1000.0, 200.0, 5000.0),
@@ -487,6 +551,14 @@ struct BlockVals {
     room_size: DspRoomSize,
     amp_gain_db: f32,
     amp_level_db: f32,
+    comp_on: bool,
+    comp_amount: f32,
+    comp_level_db: f32,
+    drive_on: bool,
+    drive_gain: f32,
+    drive_tone: f32,
+    drive_volume_db: f32,
+    drive_flavour: DspFlavour,
     low_freq: f32,
     low_gain: f32,
     mid_freq: f32,
@@ -618,6 +690,14 @@ fn sample_params(p: &RevaanpParams, block_len: u32) -> BlockVals {
         room_size: p.room_size.value().to_dsp(),
         amp_gain_db: p.amp_gain_db.smoothed.next_step(n),
         amp_level_db: p.amp_level_db.smoothed.next_step(n),
+        comp_on: p.comp_on.value(),
+        comp_amount: p.comp_amount.smoothed.next_step(n),
+        comp_level_db: p.comp_level_db.smoothed.next_step(n),
+        drive_on: p.drive_on.value(),
+        drive_gain: p.drive_gain.smoothed.next_step(n),
+        drive_tone: p.drive_tone.value(),
+        drive_volume_db: p.drive_volume_db.smoothed.next_step(n),
+        drive_flavour: p.drive_flavour.value().to_dsp(),
         low_freq: p.low_freq.value(),
         low_gain: p.low_gain.smoothed.next_step(n),
         mid_freq: p.mid_freq.value(),
@@ -661,6 +741,14 @@ fn apply_params_to_dsp(dsp: &mut Chain, s: &BlockVals) {
     for lane in dsp.lanes.iter_mut() {
         lane.amp_gain_db = s.amp_gain_db;
         lane.amp_level_db = s.amp_level_db;
+        lane.comp.on = s.comp_on;
+        lane.comp.amount = s.comp_amount;
+        lane.comp.level_db = s.comp_level_db;
+        lane.drive.on = s.drive_on;
+        lane.drive.gain = s.drive_gain;
+        lane.drive.volume_db = s.drive_volume_db;
+        lane.drive.flavour = s.drive_flavour;
+        lane.drive.set_tone(s.drive_tone);
         lane.eq.low_freq = s.low_freq;
         lane.eq.low_gain = s.low_gain;
         lane.eq.mid_freq = s.mid_freq;
@@ -1259,6 +1347,19 @@ fn push_to_params(p: &RevaanpParams, setter: &ParamSetter, cur: &Preset) {
     }
     f!(&p.amp_gain_db, cur.amp_gain_db);
     f!(&p.amp_level_db, cur.amp_level_db);
+    b!(&p.comp_on, cur.comp.on);
+    f!(&p.comp_amount, cur.comp.amount);
+    f!(&p.comp_level_db, cur.comp.level_db);
+    b!(&p.drive_on, cur.drive.on);
+    f!(&p.drive_gain, cur.drive.gain);
+    f!(&p.drive_tone, cur.drive.tone);
+    f!(&p.drive_volume_db, cur.drive.volume_db);
+    if p.drive_flavour.value() != DriveFlavourParam::from_preset(cur.drive.flavour) {
+        setter.set_parameter(
+            &p.drive_flavour,
+            DriveFlavourParam::from_preset(cur.drive.flavour),
+        );
+    }
     f!(&p.low_freq, cur.eq.low_freq);
     f!(&p.low_gain, cur.eq.low_gain);
     f!(&p.mid_freq, cur.eq.mid_freq);
@@ -1302,6 +1403,14 @@ fn pull_to_current(p: &RevaanpParams, cur: &mut Preset) {
     cur.room_size = p.room_size.value().to_preset();
     cur.amp_gain_db = p.amp_gain_db.value();
     cur.amp_level_db = p.amp_level_db.value();
+    cur.comp.on = p.comp_on.value();
+    cur.comp.amount = p.comp_amount.value();
+    cur.comp.level_db = p.comp_level_db.value();
+    cur.drive.on = p.drive_on.value();
+    cur.drive.gain = p.drive_gain.value();
+    cur.drive.tone = p.drive_tone.value();
+    cur.drive.volume_db = p.drive_volume_db.value();
+    cur.drive.flavour = p.drive_flavour.value().to_preset();
     cur.eq.low_freq = p.low_freq.value();
     cur.eq.low_gain = p.low_gain.value();
     cur.eq.mid_freq = p.mid_freq.value();
@@ -1582,6 +1691,65 @@ mod tests {
         assert!(!sync.knobs_from_ui(&rig));
         rig.current.input_db = 4.5;
         assert!(sync.knobs_from_ui(&rig), "edição de knob da UI é detectada");
+    }
+
+    /// Os pedais são knobs como os outros: mexer neles tem que publicar nos
+    /// params do host (automação/save) e chegar no DSP da cadeia.
+    #[test]
+    fn pedais_da_ui_publicam_nos_params_e_no_dsp() {
+        let (_params, sync, mut rig) = daw_de_projeto();
+        assert!(!sync.knobs_from_ui(&rig));
+        rig.current.comp.on = true;
+        rig.current.drive.on = true;
+        assert!(sync.knobs_from_ui(&rig), "pedal da UI é edição de knob");
+
+        // Caminho dos params → DSP (mesmo de `Revaanp::process`).
+        let mut vals = sample_params(&RevaanpParams::default(), 64);
+        vals.comp_on = true;
+        vals.comp_amount = 0.9;
+        vals.comp_level_db = 3.0;
+        vals.drive_on = true;
+        vals.drive_gain = 0.8;
+        vals.drive_tone = 0.2;
+        vals.drive_volume_db = -4.0;
+        vals.drive_flavour = DspFlavour::Screamer;
+        let mut dsp = Chain::new();
+        apply_params_to_dsp(&mut dsp, &vals);
+        for lane in dsp.lanes.iter() {
+            assert!(lane.comp.on && lane.drive.on);
+            assert!((lane.comp.amount - 0.9).abs() < 1e-6);
+            assert!((lane.comp.level_db - 3.0).abs() < 1e-6);
+            assert!((lane.drive.gain - 0.8).abs() < 1e-6);
+            assert!((lane.drive.tone() - 0.2).abs() < 1e-6);
+            assert!((lane.drive.volume_db + 4.0).abs() < 1e-6);
+            assert_eq!(lane.drive.flavour, DspFlavour::Screamer);
+        }
+    }
+
+    /// Os pedais vêm desligados dos params (é o default de fábrica), com o
+    /// mesmo caráter "transparente" do preset.
+    #[test]
+    fn pedais_vem_desligados_dos_params() {
+        let params = RevaanpParams::default();
+        let mut cur = Preset {
+            comp: revaanp_preset::CompParams {
+                on: true,
+                amount: 0.1,
+                level_db: 9.0,
+            },
+            drive: revaanp_preset::DriveParams {
+                on: true,
+                gain: 0.1,
+                tone: 0.9,
+                volume_db: 5.0,
+                flavour: PresetFlavour::Screamer,
+            },
+            ..Preset::default()
+        };
+        pull_to_current(&params, &mut cur);
+        assert_eq!(cur.comp, revaanp_preset::CompParams::default());
+        assert_eq!(cur.drive, revaanp_preset::DriveParams::default());
+        assert!(!cur.comp.on && !cur.drive.on, "params default: desligados");
     }
 
     /// Edição da UI (carregar amp) precisa versionar e persistir no projeto.

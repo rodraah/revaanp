@@ -4,7 +4,13 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 
 ### a corrigir: 
 
-- PLUGIN (maybe standalone too): The plugin interprets the numbers on the numpad as the arrows as if the numlock was off (but it was on, it works on the system).
+- COMPRESSOR:
+	- I would add a lil bit more effect. Its kinda hard to notice.
+- DRIVE:
+	- SCREAMER:
+		- Something in the mid range is a lil bit resonant. It is one of the filters.
+- AMP:
+	- The "Q" for the "Low" and "High" is way too resonant, it should be smoother
 
 ### adiado
 
@@ -12,6 +18,7 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 
 ### a implementar no futuro: 
 
+- Lembrar últimos 5 amps e últimos 5 cabs escolhidos
 - Implementar sugestões do header do amXData
 - Criar presets de fábrica
 - Transpose

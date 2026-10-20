@@ -30,8 +30,16 @@ fn cv_rmode(s: revaanp_preset::ReverbMode) -> revaanp_dsp::RoomMode {
     }
 }
 
+fn cv_flavour(s: revaanp_preset::DriveFlavour) -> revaanp_dsp::Flavour {
+    match s {
+        revaanp_preset::DriveFlavour::Transparent => revaanp_dsp::Flavour::Transparent,
+        revaanp_preset::DriveFlavour::Screamer => revaanp_dsp::Flavour::Screamer,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
+    PreFx,
     Amp,
     Cab,
     Delay,
@@ -415,6 +423,14 @@ impl Rig {
         self.dsp.cab.room_send = p.room_send;
         self.dsp.cab.room_size = cv_room(p.room_size);
         for l in self.dsp.lanes.iter_mut() {
+            l.comp.on = p.comp.on;
+            l.comp.amount = p.comp.amount;
+            l.comp.level_db = p.comp.level_db;
+            l.drive.on = p.drive.on;
+            l.drive.gain = p.drive.gain;
+            l.drive.volume_db = p.drive.volume_db;
+            l.drive.flavour = cv_flavour(p.drive.flavour);
+            l.drive.set_tone(p.drive.tone);
             l.amp_gain_db = p.amp_gain_db;
             l.amp_level_db = p.amp_level_db;
             l.eq.low_freq = p.eq.low_freq;
@@ -531,6 +547,38 @@ mod tests {
             ctx.style().text_styles[&egui::TextStyle::Heading].size,
             style::TAM_TITULO
         );
+    }
+
+    /// Os pedais da barra superior (preset/tela) têm que chegar no DSP.
+    #[test]
+    fn pedais_chegam_no_dsp() {
+        let mut r = rig_for_test();
+        r.current.comp = revaanp_preset::CompParams {
+            on: true,
+            amount: 0.9,
+            level_db: 3.0,
+        };
+        r.current.drive = revaanp_preset::DriveParams {
+            on: true,
+            gain: 0.8,
+            tone: 0.2,
+            volume_db: -2.5,
+            flavour: revaanp_preset::DriveFlavour::Screamer,
+        };
+        r.sync_dsp();
+        for lane in r.dsp.lanes.iter() {
+            assert!(lane.comp.on && lane.drive.on);
+            assert!((lane.comp.amount - 0.9).abs() < 1e-6);
+            assert!((lane.comp.level_db - 3.0).abs() < 1e-6);
+            assert!((lane.drive.gain - 0.8).abs() < 1e-6);
+            assert!((lane.drive.tone() - 0.2).abs() < 1e-6);
+            assert!((lane.drive.volume_db + 2.5).abs() < 1e-6);
+            assert_eq!(lane.drive.flavour, revaanp_dsp::Flavour::Screamer);
+        }
+        // A tela PRE-FX tem que desenhar sem pânico (comp e drive lado a lado).
+        let ctx = Context::default();
+        r.screen = Screen::PreFx;
+        let _ = ctx.run(Default::default(), |ctx| show(ctx, &mut r));
     }
 
     /// Rig sem tocar no diretório de config do usuário.
@@ -688,6 +736,42 @@ fn pct_slider(ui: &mut Ui, label: &str, v: &mut f32, max: f32) {
     ui.horizontal(|ui| {
         ui.label(label);
         ui.add(egui::Slider::new(v, 0.0..=max));
+    });
+}
+
+/// Tela do pré-amp: compressor à esquerda, drive à direita (é o `PRE-FX` do
+/// layout novo; aqui ainda como aba enquanto a fase 3 não vem).
+fn screen_prefx(ui: &mut Ui, r: &mut Rig) {
+    ui.heading("Pré-FX — pedais");
+    ui.label("Antes do amp, depois do gate.");
+    ui.separator();
+    let p = &mut r.current;
+    ui.columns(2, |cols| {
+        let comp = &mut p.comp;
+        cols[0].strong("Compressor");
+        cols[0].checkbox(&mut comp.on, "Ativo");
+        pct_slider(&mut cols[0], "Comp", &mut comp.amount, 1.0);
+        db_slider(&mut cols[0], "Level", &mut comp.level_db, -10.0, 10.0);
+
+        let drive = &mut p.drive;
+        cols[1].strong("Drive");
+        cols[1].checkbox(&mut drive.on, "Ativo");
+        pct_slider(&mut cols[1], "Gain", &mut drive.gain, 1.0);
+        pct_slider(&mut cols[1], "Timbre", &mut drive.tone, 1.0);
+        db_slider(&mut cols[1], "Volume", &mut drive.volume_db, -24.0, 12.0);
+        cols[1].horizontal(|ui| {
+            ui.label("Flavour");
+            ui.selectable_value(
+                &mut drive.flavour,
+                revaanp_preset::DriveFlavour::Transparent,
+                "Transparente",
+            );
+            ui.selectable_value(
+                &mut drive.flavour,
+                revaanp_preset::DriveFlavour::Screamer,
+                "Screamer",
+            );
+        });
     });
 }
 
@@ -977,6 +1061,7 @@ pub fn show(ctx: &Context, r: &mut Rig) {
     }
     egui::TopBottomPanel::top("top").show(ctx, |ui| {
         ui.horizontal(|ui| {
+            ui.selectable_value(&mut r.screen, Screen::PreFx, "Pré-FX");
             ui.selectable_value(&mut r.screen, Screen::Amp, "Amp");
             ui.selectable_value(&mut r.screen, Screen::Cab, "Cab");
             ui.selectable_value(&mut r.screen, Screen::Delay, "Delay");
@@ -989,6 +1074,7 @@ pub fn show(ctx: &Context, r: &mut Rig) {
     });
     egui::CentralPanel::default().show(ctx, |ui| {
         match r.screen {
+            Screen::PreFx => screen_prefx(ui, r),
             Screen::Amp => screen_amp(ui, r),
             Screen::Cab => screen_cab(ui, r),
             Screen::Delay => screen_delay(ui, r),

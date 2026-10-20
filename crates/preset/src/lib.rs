@@ -49,6 +49,63 @@ impl Default for EqParams {
     }
 }
 
+/// Caráter do drive (controle "Flavour").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DriveFlavour {
+    /// Drive transparente (JHS Morning Glory).
+    #[default]
+    Transparent,
+    /// Tube-screamer.
+    Screamer,
+}
+
+/// Parâmetros do compressor pré-amp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct CompParams {
+    pub on: bool,
+    /// 0..1 — quantidade de compressão.
+    pub amount: f32,
+    /// Ganho de compensação (dB) somado ao automático.
+    pub level_db: f32,
+}
+
+impl Default for CompParams {
+    fn default() -> Self {
+        Self {
+            on: false,
+            amount: 0.35,
+            level_db: 0.0,
+        }
+    }
+}
+
+/// Parâmetros do drive pré-amp.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct DriveParams {
+    pub on: bool,
+    /// 0..1 — pré-ganho (0 → +18/+24 dB, conforme o flavour).
+    pub gain: f32,
+    /// 0..1 — timbre (800 Hz → 8 kHz).
+    pub tone: f32,
+    pub volume_db: f32,
+    pub flavour: DriveFlavour,
+}
+
+impl Default for DriveParams {
+    fn default() -> Self {
+        Self {
+            on: false,
+            gain: 0.5,
+            tone: 0.6,
+            volume_db: 0.0,
+            flavour: DriveFlavour::Transparent,
+        }
+    }
+}
+
 /// Parâmetros do delay.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,6 +174,11 @@ pub struct Preset {
     pub amp_gain_db: f32,
     #[serde(default)]
     pub amp_level_db: f32,
+    /// Pedais pré-amp (`#[serde(default)]`: presets antigos seguem válidos).
+    #[serde(default)]
+    pub comp: CompParams,
+    #[serde(default)]
+    pub drive: DriveParams,
     pub eq: EqParams,
     pub cab_on: bool,
     pub ir_path: String,
@@ -142,6 +204,8 @@ impl Default for Preset {
             amp_path: String::new(),
             amp_gain_db: 0.0,
             amp_level_db: 0.0,
+            comp: CompParams::default(),
+            drive: DriveParams::default(),
             eq: EqParams::default(),
             cab_on: false,
             ir_path: String::new(),
@@ -171,6 +235,8 @@ impl Preset {
                 amp_path: String::new(),
                 amp_gain_db: 0.0,
                 amp_level_db: 0.0,
+                comp: CompParams::default(),
+                drive: DriveParams::default(),
                 eq: EqParams::default(),
                 cab_on: false,
                 ir_path: String::new(),
@@ -204,6 +270,8 @@ impl Preset {
                 amp_path: String::new(),
                 amp_gain_db: 0.0,
                 amp_level_db: 0.0,
+                comp: CompParams::default(),
+                drive: DriveParams::default(),
                 eq: EqParams {
                     low_freq: 120.0,
                     low_gain: 1.5,
@@ -245,6 +313,8 @@ impl Preset {
                 amp_path: String::new(),
                 amp_gain_db: 0.0,
                 amp_level_db: 0.0,
+                comp: CompParams::default(),
+                drive: DriveParams::default(),
                 eq: EqParams {
                     low_freq: 120.0,
                     low_gain: 1.0,
@@ -460,6 +530,18 @@ mod tests {
             amp_path: "/tmp/amp.amXData".to_string(),
             amp_gain_db: 4.0,
             amp_level_db: -1.5,
+            comp: CompParams {
+                on: true,
+                amount: 0.8,
+                level_db: 6.0,
+            },
+            drive: DriveParams {
+                on: true,
+                gain: 0.7,
+                tone: 0.3,
+                volume_db: -4.5,
+                flavour: DriveFlavour::Screamer,
+            },
             eq: EqParams {
                 low_freq: 120.0,
                 low_gain: 2.5,
@@ -512,6 +594,45 @@ mod tests {
             std::process::id(),
             since
         ))
+    }
+
+    /// Presets gravados antes dos pedais (sem `comp`/`drive`) continuam
+    /// carregando, com os pedais desligados.
+    #[test]
+    fn json_antigo_carrega_com_os_pedais_desligados() {
+        let json = r#"{
+            "version": 1,
+            "name": "Antigo",
+            "favorite": false,
+            "amp_path": "",
+            "eq": {
+                "low_freq": 100.0, "low_gain": 0.0, "mid_freq": 1000.0,
+                "mid_gain": 0.0, "mid_q": 0.7, "high_freq": 5000.0, "high_gain": 0.0
+            },
+            "cab_on": false,
+            "ir_path": "",
+            "cab_level_db": 0.0,
+            "cab_lowcut": 0.0,
+            "cab_highcut": 20000.0,
+            "room_send": 0.0,
+            "room_size": "medium",
+            "delay": {
+                "on": false, "sync": false, "pingpong": false, "time_ms": 350.0,
+                "beats": 0.5, "feedback": 0.25, "mix": 0.2, "tone": 0.5
+            },
+            "reverb": {
+                "on": false, "mode": "hall", "mix": 0.2, "predelay_ms": 20.0,
+                "decay": 0.5, "lowcut": 0.0, "highcut": 20000.0
+            },
+            "gate_thr": -80.0,
+            "input_db": 0.0,
+            "output_db": 0.0,
+            "stereo": false
+        }"#;
+        let p: Preset = serde_json::from_str(json).expect("preset antigo deve carregar");
+        assert_eq!(p.comp, CompParams::default());
+        assert_eq!(p.drive, DriveParams::default());
+        assert!(!p.comp.on && !p.drive.on, "pedais devem vir desligados");
     }
 
     #[test]

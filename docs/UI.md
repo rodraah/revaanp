@@ -70,7 +70,8 @@ status | IR · taps · taxas                                             |
   grandes (curva da EQ, envelope do IR).
 - **Seções: `PRE-FX` · `AMP` · `CAB` · `EFFECTS`.** O GATE saiu do trilho (não é
   clicável) e continua na barra inferior, que fica igual; o `PRE-FX`
-  (compressor + drive) ainda não existe no DSP — a tela só reserva o lugar.
+  (compressor + drive) já existe no DSP — por enquanto como uma aba
+  a mais na barra atual, antes da fase 3 (§7).
 - **`EFFECTS` = delay + reverb lado a lado** na mesma tela (adiante os dois
   viram pedais).
 - **Fixos em todas as telas**: barra de preset, trilho, barra inferior

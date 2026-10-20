@@ -5,7 +5,9 @@ pub mod fx;
 
 pub use amx::{Gen, LoadError, Model};
 pub use chain::{Ambience, CabParams, Chain, Lane, UtilParams};
-pub use fx::{Biquad, Delay, Gate, Ir, Reverb, Room, RoomMode, RoomSize, SemiEq};
+pub use fx::{
+    Biquad, Comp, Delay, Drive, Flavour, Gate, Ir, Reverb, Room, RoomMode, RoomSize, SemiEq,
+};
 
 /// Taxa nativa do motor amX.
 pub const ENGINE_SR: f32 = 44100.0;
@@ -278,6 +280,427 @@ mod tests {
         assert!(dif > 1e-3, "ping-pong não abriu: dif={dif}");
     }
 
+    // ---------------- pedais pré-amp (comp + drive) ----------------
+
+    /// Magnitude (dB) da DFT na frequência `freq`, pelo método de Goertzel.
+    fn bin_db(s: &[f32], freq: f32, sr: f32) -> f32 {
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, v) in s.iter().enumerate() {
+            let t = 2.0 * std::f64::consts::PI * freq as f64 * i as f64 / sr as f64;
+            re += *v as f64 * t.cos();
+            im -= *v as f64 * t.sin();
+        }
+        let m = (re * re + im * im).sqrt() / s.len() as f64;
+        (20.0 * m.max(1e-12).log10()) as f32
+    }
+
+    fn sine(i: usize, freq: f32, amp: f32) -> f32 {
+        amp * (2.0 * std::f32::consts::PI * freq * i as f32 / ENGINE_SR).sin()
+    }
+
+    fn rms(s: &[f32]) -> f32 {
+        (s.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / s.len() as f64).sqrt() as f32
+    }
+
+    /// Desligados, os pedais não podem tocar no sinal (nem em silêncio).
+    #[test]
+    fn pedais_desligados_sao_bypass() {
+        let mut c = Comp::new();
+        let mut d = Drive::new();
+        for x in [0.0f32, 0.25, -0.5, 1.0] {
+            assert_eq!(c.process(x), x);
+            assert_eq!(d.process(x), x);
+        }
+    }
+
+    /// O compressor precisa segurar os picos e o `Level` devolver o volume.
+    #[test]
+    fn comp_segura_picos_e_o_level_devolve_o_nivel() {
+        fn peak_with(amount: f32, level_db: f32) -> f32 {
+            let mut c = Comp::new();
+            c.on = true;
+            c.amount = amount;
+            c.level_db = level_db;
+            let mut p = 0.0f32;
+            for i in 0..22050 {
+                let y = c.process(sine(i, 220.0, 0.6));
+                if i > 8000 {
+                    p = p.max(y.abs());
+                }
+            }
+            p
+        }
+        let clean = 0.6;
+        let p0 = peak_with(1.0, 0.0);
+        let gr_db = 20.0 * (clean / p0).log10();
+        assert!(gr_db > 3.0, "redução de pico de só {gr_db:.1} dB");
+        // `Level` é ganho puro por cima do automático.
+        let p6 = peak_with(1.0, 6.0);
+        let d_db = 20.0 * (p6 / p0).log10();
+        assert!(
+            (d_db - 6.0).abs() < 0.5,
+            "level não devolveu o nível: {d_db} dB"
+        );
+        // No mínimo o controle quase não comprime.
+        let light = 20.0 * (clean / peak_with(0.0, 0.0)).log10();
+        assert!(light < 1.5, "amount 0 comprimindo demais: {light} dB");
+    }
+
+    /// O compressor tem que ser perceptível já no meio do knob (antes o
+    /// `amount` só agia nos picos mais altos e a compensação mascarava).
+    #[test]
+    fn comp_no_meio_do_knob_ja_comprime() {
+        let mut c = Comp::new();
+        c.on = true;
+        c.amount = 0.35;
+        let mut p = 0.0f32;
+        for i in 0..22050 {
+            let y = c.process(sine(i, 220.0, 0.6));
+            if i > 8000 {
+                p = p.max(y.abs());
+            }
+        }
+        let gr = 20.0 * (0.6 / p).log10();
+        assert!(gr > 3.0, "compressor quase inaudível: {gr:.1} dB");
+    }
+
+    // ---------------- invariantes dos filtros ----------------
+    //
+    // Estes testes existem por causa de um bug real: a fórmula do shelf estava
+    // sem o fator `2*sqrt(A)` e um Low de +15 dB virava um pico de +19,5 dB em
+    // 82 Hz com um vale de −5,7 dB em 200 Hz. Testar só "o som mudou" não
+    // pega isso; testar a forma da resposta, sim.
+
+    /// Frequências de 10 Hz a 20 kHz (espaçamento logarítmico).
+    fn sweep() -> Vec<f32> {
+        (0..=60)
+            .map(|i| 10.0 * 2000.0f32.powf(i as f32 / 60.0))
+            .collect()
+    }
+
+    /// Ganho medido de verdade, processando uma senoide pelo filtro.
+    fn measured_gain_db(mut bq: Biquad, freq: f32) -> f32 {
+        let mut s = Vec::new();
+        for i in 0..44100 {
+            s.push(bq.process(sine(i, freq, 0.25)));
+        }
+        let input = 0.25 / std::f32::consts::SQRT_2;
+        // 8820 amostras = 200 ciclos de 1 kHz (sem descontinuidade na janela).
+        20.0 * (rms(&s[8820..]) / input).log10()
+    }
+
+    /// Shelf nenhum pode ressonar: a resposta fica sempre entre 0 dB e o ganho
+    /// pedido, é monotônica e passa por metade do ganho em `f0`.
+    #[test]
+    fn shelves_nao_ressoam() {
+        for f0 in [80.0f32, 120.0, 400.0, 4500.0] {
+            for g in [-15.0f32, -6.0, 6.0, 15.0] {
+                for slope in [0.5f32, 1.0] {
+                    let mut low = Biquad::default();
+                    low.lowshelf_slope(f0, g, slope, ENGINE_SR);
+                    let (lo, hi) = (g.min(0.0) - 0.2, g.max(0.0) + 0.2);
+                    // Boost desce de `g` até 0; corte sobe de `g` até 0.
+                    let dir = if g > 0.0 { -1.0 } else { 1.0 };
+                    let mut prev = -dir * f32::INFINITY;
+                    for f in sweep() {
+                        let db = low.freq_db(f, ENGINE_SR);
+                        assert!(
+                            db >= lo && db <= hi,
+                            "low shelf {g} dB @ {f0} Hz (slope {slope}): {db:.1} dB em {f} Hz"
+                        );
+                        assert!(
+                            db * dir >= prev * dir - 0.1,
+                            "low shelf não monotônico: {prev:.1} → {db:.1} dB em {f} Hz"
+                        );
+                        prev = db;
+                    }
+                    let half = low.freq_db(f0, ENGINE_SR);
+                    assert!(
+                        (half - g / 2.0).abs() < 0.5,
+                        "meia-ganho em {f0} Hz: {half}"
+                    );
+                    assert!((low.freq_db(10.0, ENGINE_SR) - g).abs() < 0.7);
+                    assert!(low.freq_db(20000.0, ENGINE_SR).abs() < 0.7);
+
+                    let mut high = Biquad::default();
+                    high.highshelf_slope(f0, g, slope, ENGINE_SR);
+                    // Boost sobe de 0 até `g`; corte desce de 0 até `g`.
+                    let dir = if g > 0.0 { 1.0 } else { -1.0 };
+                    let mut prev = -dir * f32::INFINITY;
+                    for f in sweep() {
+                        let db = high.freq_db(f, ENGINE_SR);
+                        assert!(
+                            db >= lo && db <= hi,
+                            "high shelf {g} dB @ {f0} Hz (slope {slope}): {db:.1} dB em {f} Hz"
+                        );
+                        assert!(
+                            db * dir >= prev * dir - 0.1,
+                            "high shelf não monotônico: {prev:.1} → {db:.1} dB em {f} Hz"
+                        );
+                        prev = db;
+                    }
+                    assert!((high.freq_db(f0, ENGINE_SR) - g / 2.0).abs() < 0.5);
+                    assert!(high.freq_db(10.0, ENGINE_SR).abs() < 0.7);
+                    assert!((high.freq_db(20000.0, ENGINE_SR) - g).abs() < 0.7);
+                }
+            }
+        }
+    }
+
+    /// Um `peak` bate o ganho pedido no centro e não passa disso em nenhum
+    /// ponto (sem pico extra) — é o que garante o Q do Mid do amp.
+    #[test]
+    fn peak_bate_com_o_ganho_do_centro() {
+        for f0 in [200.0f32, 1000.0, 5000.0] {
+            for g in [-15.0f32, -6.0, 6.0, 15.0] {
+                for q in [0.3f32, 0.9, 4.0] {
+                    let mut bq = Biquad::default();
+                    bq.peak(f0, g, q, ENGINE_SR);
+                    let center = bq.freq_db(f0, ENGINE_SR);
+                    assert!((center - g).abs() < 0.1, "peak {g} dB @ {f0}: {center}");
+                    let (lo, hi) = (g.min(0.0) - 0.15, g.max(0.0) + 0.15);
+                    for f in sweep() {
+                        let db = bq.freq_db(f, ENGINE_SR);
+                        assert!(
+                            db >= lo && db <= hi,
+                            "peak {g} dB @ {f0} Q {q}: {db} em {f}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Low/high-pass de 2ª ordem no desenho esperado.
+    #[test]
+    fn lowpass_e_highpass_batem_com_o_desenho() {
+        // Butterworth (Q = 0,707): 0 dB no extremo passante, −3 dB em `f0`.
+        let mut lp = Biquad::default();
+        lp.lowpass_q(1000.0, std::f32::consts::FRAC_1_SQRT_2, ENGINE_SR);
+        assert!(lp.freq_db(10.0, ENGINE_SR).abs() < 0.05);
+        assert!((lp.freq_db(1000.0, ENGINE_SR) + 3.0).abs() < 0.1);
+        assert!(lp.freq_db(20000.0, ENGINE_SR) < -40.0);
+        assert!(sweep().iter().all(|f| lp.freq_db(*f, ENGINE_SR) <= 0.01));
+
+        // O `highpass`/`lowpass` sem Q explícito usam Q = 1 (levemente
+        // ressonante, +1,25 dB no pico): 0 dB em `f0`, não −3 dB.
+        let mut hp = Biquad::default();
+        hp.highpass(100.0, ENGINE_SR);
+        assert!(hp.freq_db(100.0, ENGINE_SR).abs() < 0.05);
+        assert!(hp.freq_db(20000.0, ENGINE_SR).abs() < 0.05);
+        assert!(hp.freq_db(5.0, ENGINE_SR) < -40.0);
+        assert!(sweep().iter().all(|f| hp.freq_db(*f, ENGINE_SR) <= 1.3));
+    }
+
+    /// A resposta analítica (`freq_db`) tem que bater com o filtro rodando de
+    /// verdade. Sem isso, um coeficiente errado passa despercebido nos testes.
+    #[test]
+    fn freq_db_bate_com_o_filtro_real() {
+        let mut lowshelf = Biquad::default();
+        lowshelf.lowshelf_slope(120.0, 9.0, 0.5, ENGINE_SR);
+        let mut highshelf = Biquad::default();
+        highshelf.highshelf_slope(4500.0, 9.0, 1.0, ENGINE_SR);
+        let mut peak = Biquad::default();
+        peak.peak(800.0, 9.0, 1.0, ENGINE_SR);
+        let mut lowpass = Biquad::default();
+        lowpass.lowpass_q(1000.0, 0.5412, ENGINE_SR);
+        let mut highpass = Biquad::default();
+        highpass.highpass(100.0, ENGINE_SR);
+
+        for bq in [lowshelf, highshelf, peak, lowpass, highpass] {
+            for f in [200.0f32, 1000.0, 4000.0] {
+                let analytic = bq.freq_db(f, ENGINE_SR);
+                let measured = measured_gain_db(bq.clone(), f);
+                assert!(
+                    (measured - analytic).abs() < 0.15,
+                    "freq_db não bate: analítico {analytic:.2} dB, medido {measured:.2} dB em {f} Hz"
+                );
+            }
+        }
+    }
+
+    /// Os shelves de graves/agudos do EQ do amp precisam ser largos: com a
+    /// inclinação máxima a transição fica "bump" ressonante perto do corte.
+    #[test]
+    fn eq_do_amp_usa_shelves_suaves() {
+        let mut low = Biquad::default();
+        low.lowshelf_slope(120.0, 15.0, 0.5, ENGINE_SR);
+        let db: Vec<f32> = [50.0, 82.0, 120.0, 200.0, 400.0]
+            .iter()
+            .map(|f| low.freq_db(*f, ENGINE_SR))
+            .collect();
+        assert!(db[3] > 3.0, "low shelf estreito demais: {db:?}");
+        assert!(db.iter().all(|d| *d <= 15.5), "shelf com pico: {db:?}");
+        assert!(
+            db.windows(2).all(|w| w[0] >= w[1]),
+            "resposta do low shelf não é monotônica: {db:?}"
+        );
+
+        let mut high = Biquad::default();
+        high.highshelf_slope(4500.0, 15.0, 0.5, ENGINE_SR);
+        let at2k = high.freq_db(2000.0, ENGINE_SR);
+        assert!(at2k < 13.5, "high shelf estreito demais: {at2k:.1} dB");
+        assert!(high.freq_db(8000.0, ENGINE_SR) < 15.5);
+    }
+
+    /// Os pedais rodam **depois** do gate: um sinal abaixo do limiar continua
+    /// mudo, mesmo com o compressor levantando o nível (a compensação
+    /// automática passaria do limiar se o gate viesse depois).
+    #[test]
+    fn pedais_rodam_depois_do_gate() {
+        let mut c = Chain::new();
+        c.cab.on = false;
+        c.lanes[0].amp_on = false;
+        c.amb.delay.on = false;
+        c.amb.reverb.on = false;
+        c.util.gate_thr = -42.0;
+        c.lanes[0].comp.on = true;
+        c.lanes[0].comp.amount = 1.0;
+        let mut p = 0.0f32;
+        for i in 0..20000 {
+            let x = sine(i, 220.0, 0.0032); // ~-50 dBFS
+            let (l, _) = c.process(x, x);
+            p = p.max(l.abs());
+        }
+        assert!(p < 1e-6, "gate antes dos pedais: saiu {p}");
+    }
+
+    /// O drive tem que saturar (harmônicos) e o volume escalar a saída.
+    #[test]
+    fn drive_satura_e_o_volume_escala() {
+        let mut d = Drive::new();
+        d.on = true;
+        d.gain = 0.8;
+        d.set_tone(1.0);
+        let mut s = Vec::new();
+        for i in 0..44100 {
+            s.push(d.process(sine(i, 440.0, 0.3)));
+        }
+        let tail = &s[8820..];
+        let h1 = bin_db(tail, 440.0, ENGINE_SR);
+        let h3 = bin_db(tail, 1320.0, ENGINE_SR);
+        assert!(h3 - h1 > -20.0, "drive limpo demais: h1={h1} h3={h3}");
+
+        let base = rms(tail);
+        let mut louder = Drive::new();
+        louder.on = true;
+        louder.gain = 0.8;
+        louder.set_tone(1.0);
+        louder.volume_db = 6.0;
+        let mut s2 = Vec::new();
+        for i in 0..44100 {
+            s2.push(louder.process(sine(i, 440.0, 0.3)));
+        }
+        let d_db = 20.0 * (rms(&s2[8820..]) / base).log10();
+        assert!((d_db - 6.0).abs() < 0.5, "volume não escalou: {d_db} dB");
+    }
+
+    /// O `Screamer` clipa assimétrico: mais 2º harmônico que o `Transparent`.
+    #[test]
+    fn screamer_gera_harmonicos_pares() {
+        fn h2(flavour: Flavour) -> f32 {
+            let mut d = Drive::new();
+            d.on = true;
+            d.gain = 0.8;
+            d.set_tone(1.0);
+            d.flavour = flavour;
+            let mut s = Vec::new();
+            for i in 0..44100 {
+                s.push(d.process(sine(i, 440.0, 0.3)));
+            }
+            let tail = &s[8820..];
+            bin_db(tail, 880.0, ENGINE_SR) - bin_db(tail, 440.0, ENGINE_SR)
+        }
+        let (tr, sc) = (h2(Flavour::Transparent), h2(Flavour::Screamer));
+        assert!(
+            sc - tr > 20.0,
+            "screamer sem harmônicos pares: transparent={tr} screamer={sc}"
+        );
+    }
+
+    /// O corte de graves de cada flavour tem que ser suave: o `Screamer` não
+    /// pode sumir com o corpo (antes era um highpass de 720 Hz) e o
+    /// `Transparent` só leva um leve corte.
+    #[test]
+    fn drive_grave_suave_por_flavour() {
+        fn gain_db(flavour: Flavour, freq: f32) -> f32 {
+            let mut d = Drive::new();
+            d.on = true;
+            d.gain = 0.0; // sem drive o clip é praticamente linear
+            d.set_tone(1.0);
+            d.flavour = flavour;
+            let mut s = Vec::new();
+            for i in 0..44100 {
+                s.push(d.process(sine(i, freq, 0.1)));
+            }
+            let input = 0.1 / std::f32::consts::SQRT_2;
+            20.0 * (rms(&s[8820..]) / input).log10()
+        }
+        // 82 Hz = corda mais grave (E2).
+        let sc = gain_db(Flavour::Screamer, 82.0);
+        let tr = gain_db(Flavour::Transparent, 82.0);
+        assert!(
+            (-8.0..=-2.0).contains(&sc),
+            "screamer tirando graves demais: {sc} dB"
+        );
+        assert!(
+            (-5.0..=-1.0).contains(&tr),
+            "transparent com graves demais: {tr} dB"
+        );
+        // Em 440 Hz (A4) os dois já estão praticamente planos.
+        assert!(gain_db(Flavour::Screamer, 440.0) > -2.5);
+        assert!(gain_db(Flavour::Transparent, 440.0) > -0.5);
+    }
+
+    /// O oversampling 2× existe para não devolver aliasing das notas agudas.
+    #[test]
+    fn drive_oversampling_reduz_alias() {
+        const F0: f32 = 7000.0;
+        let gain_db = 18.0;
+        let g = 2f32.powf(gain_db * 0.166_096_4);
+        // Referência: o mesmo caminho clipando na taxa base.
+        let mut lp = Biquad::default();
+        lp.lowpass_q(8000.0, std::f32::consts::FRAC_1_SQRT_2, ENGINE_SR);
+        let mut dc = Biquad::default();
+        dc.highpass(20.0, ENGINE_SR);
+        let mut naive = Vec::new();
+        let mut d = Drive::new();
+        d.on = true;
+        d.gain = 1.0; // → +18 dB (máximo do `Transparent`)
+        d.set_tone(1.0);
+        let mut over = Vec::new();
+        for i in 0..88200 {
+            let x = sine(i, F0, 0.3);
+            naive.push(dc.process(lp.process((x * g).tanh())));
+            over.push(d.process(x));
+        }
+        // 2ª metade (o filtro já assentou) e bins exatos sobre 1 s.
+        let n = 44100;
+        let (na, ov) = (&naive[n..], &over[n..]);
+        for alias in [2100.0, 4900.0, 9100.0, 11900.0, 16100.0] {
+            let (a, b) = (bin_db(na, alias, ENGINE_SR), bin_db(ov, alias, ENGINE_SR));
+            assert!(a - b > 15.0, "alias em {alias} Hz: naive={a} drive={b}");
+        }
+    }
+
+    /// Sinal de 7 kHz no Drive passa sem perder o fundamental (o oversampling
+    /// não pode virar um filtro audível no sinal útil).
+    #[test]
+    fn drive_preserva_o_fundamental() {
+        let mut d = Drive::new();
+        d.on = true;
+        d.gain = 0.0; // sem drive: só o caminho de oversampling
+        d.set_tone(1.0);
+        let mut s = Vec::new();
+        for i in 0..44100 {
+            s.push(d.process(sine(i, 7000.0, 0.3)));
+        }
+        // amp/2 (bin de seno) − 1.8 dB do low-pass de timbre em 8 kHz − 0.25 dB
+        // do tanh suave.
+        let db = bin_db(&s[8820..], 7000.0, ENGINE_SR);
+        assert!((db - (-18.5)).abs() < 1.0, "fundamental de 7k: {db} dB");
+    }
+
     #[test]
     fn ir_impulse_response() {
         let mut ir = Ir::default();
@@ -291,4 +714,3 @@ mod tests {
         assert_eq!(ir.process(0.3), 0.3);
     }
 }
-

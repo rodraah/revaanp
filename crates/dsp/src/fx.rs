@@ -32,32 +32,49 @@ impl Biquad {
     }
 
     pub fn lowshelf(&mut self, freq: f32, gain_db: f32, sr: f32) {
+        self.lowshelf_slope(freq, gain_db, 1.0, sr);
+    }
+
+    /// Shelf de graves com inclinação explícita: `1.0` é o mais íngreme;
+    /// valores menores espalham a transição (mais suaves, sem "bump").
+    pub fn lowshelf_slope(&mut self, freq: f32, gain_db: f32, slope: f32, sr: f32) {
         let a = 10.0f32.powf(gain_db / 40.0);
         let w = 2.0 * std::f32::consts::PI * freq / sr;
         let c = w.cos();
         let s = w.sin();
-        let alpha = s / 2.0 * 2.0f32.sqrt();
-        let b0 = a * (a + 1.0 - (a - 1.0) * c + alpha);
+        let slope = slope.max(0.01);
+        let alpha = s / 2.0 * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).sqrt();
+        // O `2*sqrt(A)` faz parte da fórmula do shelf (sem ele o filtro fica
+        // com um pico ressonante quando o ganho não é 0 dB).
+        let k = 2.0 * a.sqrt() * alpha;
+        let b0 = a * (a + 1.0 - (a - 1.0) * c + k);
         let b1 = 2.0 * a * (a - 1.0 - (a + 1.0) * c);
-        let b2 = a * (a + 1.0 - (a - 1.0) * c - alpha);
-        let a0 = a + 1.0 + (a - 1.0) * c + alpha;
+        let b2 = a * (a + 1.0 - (a - 1.0) * c - k);
+        let a0 = a + 1.0 + (a - 1.0) * c + k;
         let a1 = -2.0 * (a - 1.0 + (a + 1.0) * c);
-        let a2 = a + 1.0 + (a - 1.0) * c - alpha;
+        let a2 = a + 1.0 + (a - 1.0) * c - k;
         self.setup(b0, b1, b2, a0, a1, a2);
     }
 
     pub fn highshelf(&mut self, freq: f32, gain_db: f32, sr: f32) {
+        self.highshelf_slope(freq, gain_db, 1.0, sr);
+    }
+
+    /// Shelf de agudos com inclinação explícita (ver [`Biquad::lowshelf_slope`]).
+    pub fn highshelf_slope(&mut self, freq: f32, gain_db: f32, slope: f32, sr: f32) {
         let a = 10.0f32.powf(gain_db / 40.0);
         let w = 2.0 * std::f32::consts::PI * freq / sr;
         let c = w.cos();
         let s = w.sin();
-        let alpha = s / 2.0 * 2.0f32.sqrt();
-        let b0 = a * (a + 1.0 + (a - 1.0) * c + alpha);
+        let slope = slope.max(0.01);
+        let alpha = s / 2.0 * ((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0).sqrt();
+        let k = 2.0 * a.sqrt() * alpha;
+        let b0 = a * (a + 1.0 + (a - 1.0) * c + k);
         let b1 = -2.0 * a * (a - 1.0 + (a + 1.0) * c);
-        let b2 = a * (a + 1.0 + (a - 1.0) * c - alpha);
-        let a0 = a + 1.0 - (a - 1.0) * c + alpha;
+        let b2 = a * (a + 1.0 + (a - 1.0) * c - k);
+        let a0 = a + 1.0 - (a - 1.0) * c + k;
         let a1 = 2.0 * (a - 1.0 - (a + 1.0) * c);
-        let a2 = a + 1.0 - (a - 1.0) * c - alpha;
+        let a2 = a + 1.0 - (a - 1.0) * c - k;
         self.setup(b0, b1, b2, a0, a1, a2);
     }
 
@@ -76,9 +93,15 @@ impl Biquad {
     }
 
     pub fn lowpass(&mut self, freq: f32, sr: f32) {
+        self.lowpass_q(freq, 1.0, sr);
+    }
+
+    /// Low-pass com `Q` explícito. Butterworth de ordem par é a cascata de
+    /// seções com Q = 0.5412, 1.3066, … (ver `Drive`).
+    pub fn lowpass_q(&mut self, freq: f32, q: f32, sr: f32) {
         let w = 2.0 * std::f32::consts::PI * freq / sr;
         let c = w.cos();
-        let alpha = w.sin() / 2.0;
+        let alpha = w.sin() / (2.0 * q);
         // RBJ: b0/b2 = (1 - cos)/2 e b1 = 1 - cos (ganho 1 na banda passante).
         let h = 0.5 * (1.0 - c);
         self.setup(h, 2.0 * h, h, 1.0 + alpha, -2.0 * c, 1.0 - alpha);
@@ -102,6 +125,21 @@ impl Biquad {
         self.y2 = self.y1;
         self.y1 = y;
         y
+    }
+
+    /// Ganho (dB) do filtro em `freq` (só em testes: conferir desenho de filtro).
+    #[cfg(test)]
+    pub fn freq_db(&self, freq: f32, sr: f32) -> f32 {
+        let w = 2.0 * std::f32::consts::PI * freq / sr;
+        let (c1, s1) = (w.cos(), w.sin());
+        let (c2, s2) = ((2.0 * w).cos(), (2.0 * w).sin());
+        let nr = self.b0 + self.b1 * c1 + self.b2 * c2;
+        let ni = self.b1 * s1 + self.b2 * s2;
+        let dr = 1.0 + self.a1 * c1 + self.a2 * c2;
+        let di = self.a1 * s1 + self.a2 * s2;
+        let num = (nr * nr + ni * ni).sqrt();
+        let den = (dr * dr + di * di).sqrt().max(1e-12);
+        20.0 * (num / den).log10()
     }
 }
 
@@ -156,10 +194,16 @@ impl Default for SemiEq {
 }
 
 impl SemiEq {
+    /// Inclinação dos shelves de graves/agudos. Menor que 1 = transição mais
+    /// larga; o valor máximo (1.0) fica com um "bump" ressonante no corte.
+    const SHELF_SLOPE: f32 = 0.5;
+
     pub fn update(&mut self, sr: f32) {
-        self.ls.lowshelf(self.low_freq, self.low_gain, sr);
+        self.ls
+            .lowshelf_slope(self.low_freq, self.low_gain, Self::SHELF_SLOPE, sr);
         self.pk.peak(self.mid_freq, self.mid_gain, self.mid_q, sr);
-        self.hs.highshelf(self.high_freq, self.high_gain, sr);
+        self.hs
+            .highshelf_slope(self.high_freq, self.high_gain, Self::SHELF_SLOPE, sr);
     }
 
     pub fn reset(&mut self) {
@@ -650,5 +694,288 @@ impl Gate {
 
     pub fn reset(&mut self) {
         self.env = 0.0;
+    }
+}
+
+/// Compressor de pedal (detector de pico, joelho suave).
+///
+/// Dois comandos só: `amount` move limiar (−10 → −36 dB) e razão (2:1 → 12:1)
+/// juntos, e `level_db` compensa o volume. Attack/release fixos (5/150 ms),
+/// que é o comportamento esperado de um comp de guitarra: segura o acorde sem
+/// bombear. Metade da compensação de volume é automática, para subir o
+/// `amount` não sumir com o sinal.
+#[derive(Debug, Clone)]
+pub struct Comp {
+    pub on: bool,
+    /// 0..1 — quantidade de compressão.
+    pub amount: f32,
+    /// Ganho de compensação (dB) somado ao automático.
+    pub level_db: f32,
+    env: f32,
+    atk: f32,
+    rel: f32,
+}
+
+impl Comp {
+    /// Joelho suave (dB).
+    const KNEE: f32 = 6.0;
+    /// Tempo de ataque (s).
+    const ATTACK: f32 = 0.005;
+    /// Tempo de release (s).
+    const RELEASE: f32 = 0.150;
+    /// log2(10)/20: multiplica dB para cair em potências de 2.
+    const DB2: f32 = 0.166_096_4;
+
+    pub fn new() -> Self {
+        let mut c = Self {
+            on: false,
+            amount: 0.35,
+            level_db: 0.0,
+            env: 0.0,
+            atk: 0.0,
+            rel: 0.0,
+        };
+        c.set_sr(44100.0);
+        c
+    }
+
+    pub fn set_sr(&mut self, sr: f32) {
+        self.atk = 1.0 - (-1.0 / (Self::ATTACK * sr)).exp();
+        self.rel = 1.0 - (-1.0 / (Self::RELEASE * sr)).exp();
+    }
+
+    pub fn reset(&mut self) {
+        self.env = 0.0;
+    }
+
+    pub fn process(&mut self, x: f32) -> f32 {
+        if !self.on {
+            return x;
+        }
+        let a = self.amount.clamp(0.0, 1.0);
+        let thr_db = -10.0 - 26.0 * a;
+        let ratio = 2.0 + 10.0 * a;
+        // Envelope de pico (attack quando sobe, release quando desce).
+        let level = x.abs();
+        let k = if level > self.env { self.atk } else { self.rel };
+        self.env += k * (level - self.env);
+        let e_db = 6.020_6 * self.env.max(1e-9).log2();
+        let over = e_db - thr_db;
+        let slope = 1.0 / ratio - 1.0; // < 0
+        let g_db = if over <= -0.5 * Self::KNEE {
+            0.0
+        } else if over >= 0.5 * Self::KNEE {
+            over * slope
+        } else {
+            slope * (over + 0.5 * Self::KNEE).powi(2) / (2.0 * Self::KNEE)
+        };
+        // Meia compensação automática; a outra metade fica no `level_db`.
+        let auto_db = 0.5 * (-thr_db) * (1.0 - 1.0 / ratio);
+        x * ((g_db + auto_db + self.level_db) * Self::DB2).exp2()
+    }
+}
+
+impl Default for Comp {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Caráter do drive (controle "Flavour").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Flavour {
+    /// Drive transparente, clip simétrico e pouca compressão (estilo Morning
+    /// Glory): mantém os graves e o ataque.
+    #[default]
+    Transparent,
+    /// Tube-screamer: corta graves antes do clip e satura o lado negativo
+    /// antes do positivo — harmônicos pares e médios na frente.
+    Screamer,
+}
+
+/// Overdrive com 2× oversampling.
+///
+/// `ganho → (corte de graves no Screamer) → clip em 2× → timbre (low-pass) →
+/// DC block → volume`. O oversampling existe porque clipar a 44.1 kHz gera
+/// aliasing audível nas notas agudas; são filtros **IIR**, então não há
+/// latência adicionada (só deslocamento de fase), e nada muda no alinhamento
+/// com o delay/reverb.
+#[derive(Debug, Clone)]
+pub struct Drive {
+    pub on: bool,
+    /// 0..1 — pré-ganho (0 → +18 dB no `Transparent`, +24 dB no `Screamer`).
+    pub gain: f32,
+    /// 0..1 — timbre (800 Hz → 8 kHz). Mudar exige [`Drive::set_tone`].
+    tone: f32,
+    pub volume_db: f32,
+    pub flavour: Flavour,
+    /// Corte de graves suave antes do clip (só no `Screamer`).
+    pre_shelf: Biquad,
+    /// Corte de graves suave depois do clip (só no `Transparent`).
+    post_shelf: Biquad,
+    /// Anti-imagem (subida) e anti-alias (descida), em `sr * 2`.
+    up: [Biquad; 2],
+    down: [Biquad; 2],
+    tone_lp: Biquad,
+    dc: Biquad,
+    sr: f32,
+}
+
+impl Drive {
+    /// Pré-ganho no máximo do controle (dB). O `Transparent` é um overdrive
+    /// de ganho baixo, por isso vai menos longe que o `Screamer`.
+    const TRANSPARENT_MAX_GAIN_DB: f32 = 18.0;
+    const SCREAMER_MAX_GAIN_DB: f32 = 24.0;
+    /// Corte de graves do tube-screamer: um shelf suave no lugar do highpass
+    /// de 720 Hz, que tirava corpo demais do som. Inclinação abaixo de 1 para
+    /// não deixar a transição com aquele "honk" ressonante nos médios.
+    const SCREAMER_SHELF_HZ: f32 = 380.0;
+    const SCREAMER_SHELF_DB: f32 = -4.5;
+    const SCREAMER_SHELF_SLOPE: f32 = 0.6;
+    /// O `Transparent` não filtra antes do clip; só um shelf leve depois, para
+    /// não ficar com graves demais.
+    const TRANSPARENT_SHELF_HZ: f32 = 120.0;
+    const TRANSPARENT_SHELF_DB: f32 = -3.0;
+    const TONE_MIN: f32 = 800.0;
+    const TONE_MAX: f32 = 8000.0;
+    /// Corte dos filtros de oversampling.
+    const AA_CUT: f32 = 18000.0;
+    /// DC block (o clip assimétrico desloca o sinal).
+    const DC_CUT: f32 = 20.0;
+    /// Q das seções do Butterworth de 4ª ordem.
+    const SECTIONS: [f32; 2] = [0.5412, 1.3066];
+    const DB2: f32 = 0.166_096_4;
+
+    pub fn new() -> Self {
+        let mut d = Self {
+            on: false,
+            gain: 0.5,
+            tone: 0.6,
+            volume_db: 0.0,
+            flavour: Flavour::Transparent,
+            pre_shelf: Biquad::default(),
+            post_shelf: Biquad::default(),
+            up: [Biquad::default(), Biquad::default()],
+            down: [Biquad::default(), Biquad::default()],
+            tone_lp: Biquad::default(),
+            dc: Biquad::default(),
+            sr: 44100.0,
+        };
+        d.set_sr(44100.0);
+        d
+    }
+
+    pub fn set_sr(&mut self, sr: f32) {
+        self.sr = sr;
+        let osr = sr * 2.0;
+        let cut = Self::AA_CUT.min(osr * 0.45);
+        for (i, q) in Self::SECTIONS.iter().enumerate() {
+            self.up[i].lowpass_q(cut, *q, osr);
+            self.down[i].lowpass_q(cut, *q, osr);
+        }
+        self.update_filters();
+    }
+
+    /// Recalcula os filtros de timbre/DC (seguro para chamar todo frame).
+    fn update_filters(&mut self) {
+        self.pre_shelf.lowshelf_slope(
+            Self::SCREAMER_SHELF_HZ,
+            Self::SCREAMER_SHELF_DB,
+            Self::SCREAMER_SHELF_SLOPE,
+            self.sr,
+        );
+        self.post_shelf.lowshelf(
+            Self::TRANSPARENT_SHELF_HZ,
+            Self::TRANSPARENT_SHELF_DB,
+            self.sr,
+        );
+        let f = Self::TONE_MIN + self.tone.clamp(0.0, 1.0) * (Self::TONE_MAX - Self::TONE_MIN);
+        self.tone_lp
+            .lowpass_q(f, std::f32::consts::FRAC_1_SQRT_2, self.sr);
+        self.dc.highpass(Self::DC_CUT, self.sr);
+    }
+
+    pub fn tone(&self) -> f32 {
+        self.tone
+    }
+
+    /// Timbre (0 = 800 Hz … 1 = 8 kHz) — recalcula o filtro na hora.
+    pub fn set_tone(&mut self, t: f32) {
+        let t = t.clamp(0.0, 1.0);
+        if t != self.tone {
+            self.tone = t;
+            self.update_filters();
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pre_shelf.reset();
+        self.post_shelf.reset();
+        for f in self.up.iter_mut().chain(self.down.iter_mut()) {
+            f.reset();
+        }
+        self.tone_lp.reset();
+        self.dc.reset();
+    }
+
+    pub fn process(&mut self, x: f32) -> f32 {
+        if !self.on {
+            return x;
+        }
+        let mut y = x;
+        let max_gain_db = match self.flavour {
+            Flavour::Transparent => Self::TRANSPARENT_MAX_GAIN_DB,
+            Flavour::Screamer => Self::SCREAMER_MAX_GAIN_DB,
+        };
+        if self.flavour == Flavour::Screamer {
+            y = self.pre_shelf.process(y);
+        }
+        y *= (self.gain.clamp(0.0, 1.0) * max_gain_db * Self::DB2).exp2();
+        // 2× para cima: insere um zero e filtra (o fator 2 dobra o nível, que
+        // o zero inserido tinha pela metade).
+        let a = cascade(&mut self.up, y * 2.0);
+        let b = cascade(&mut self.up, 0.0);
+        // Filtra as duas amostras (estado do filtro contínuo) e fica com a
+        // segunda na decimação.
+        let _ = cascade(&mut self.down, clip(a, self.flavour));
+        let mut y = cascade(&mut self.down, clip(b, self.flavour));
+        y = self.tone_lp.process(y);
+        if self.flavour == Flavour::Transparent {
+            y = self.post_shelf.process(y);
+        }
+        y = self.dc.process(y);
+        y * (self.volume_db * Self::DB2).exp2()
+    }
+}
+
+impl Default for Drive {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Passa por uma cascata de biquads (Butterworth de 4ª ordem, 2 seções).
+#[inline]
+fn cascade(fs: &mut [Biquad; 2], x: f32) -> f32 {
+    let mut y = x;
+    for f in fs.iter_mut() {
+        y = f.process(y);
+    }
+    y
+}
+
+/// Clip do drive. O `Screamer` é assimétrico de propósito: o lado negativo
+/// satura antes, o que gera harmônicos pares (o caráter "válvula").
+#[inline]
+fn clip(x: f32, flavour: Flavour) -> f32 {
+    match flavour {
+        Flavour::Transparent => x.tanh(),
+        Flavour::Screamer => {
+            if x >= 0.0 {
+                x.tanh()
+            } else {
+                0.7 * (x / 0.7).tanh()
+            }
+        }
     }
 }

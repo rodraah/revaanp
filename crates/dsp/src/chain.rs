@@ -1,12 +1,12 @@
-//! Cadeia completa: núcleo mono (gate -> amp(amX) -> EQ -> cab(IR+cortes+room))
-//! + ambiência estéreo (delay -> reverb). Motor amX fixo a 44100 Hz; o chamador
-//! reamostra se preciso.
+//! Cadeia completa: núcleo mono (gate -> pedais (comp -> drive) -> amp(amX) ->
+//! EQ -> cab(IR+cortes+room)) + ambiência estéreo (delay -> reverb). Motor amX
+//! fixo a 44100 Hz; o chamador reamostra se preciso.
 //!
 //! O núcleo pode rodar em uma via (padrão, entrada somada) ou duas (modo
 //! estéreo: L e R por vias separadas). A ambiência é sempre estéreo e única,
 //! então delay/reverb continuam abrindo mesmo com o núcleo em mono.
 use crate::amx::Model;
-use crate::fx::{Biquad, Delay, Gate, Ir, Reverb, Room, RoomSize, SemiEq};
+use crate::fx::{Biquad, Comp, Delay, Drive, Gate, Ir, Reverb, Room, RoomSize, SemiEq};
 
 /// Parâmetros de utilidade (barra inferior). gate_thr em dB (-80 = off).
 #[derive(Debug, Clone)]
@@ -54,6 +54,9 @@ impl Default for CabParams {
 
 /// Núcleo de uma via (mono). No modo estéreo há duas.
 pub struct Lane {
+    /// Pedais pré-amp (entre o gate e o ganho do amp).
+    pub comp: Comp,
+    pub drive: Drive,
     pub amp: Option<Model>,
     pub amp_on: bool,
     /// Ganho de entrada do módulo amp (dB), antes do modelo amX.
@@ -74,6 +77,8 @@ pub struct Lane {
 impl Lane {
     pub fn new() -> Self {
         Self {
+            comp: Comp::new(),
+            drive: Drive::new(),
             amp: None,
             amp_on: true,
             amp_gain_db: 0.0,
@@ -94,6 +99,8 @@ impl Lane {
         if let Some(a) = self.amp.as_mut() {
             a.reset();
         }
+        self.comp.reset();
+        self.drive.reset();
         self.eq.reset();
         self.ir.reset();
         self.cab_lp.reset();
@@ -120,6 +127,10 @@ impl Lane {
         let mut y = x * 10.0f32.powf(u.input_db / 20.0);
         self.gate.threshold_db = u.gate_thr;
         y = self.gate.process(y);
+        // Pedais pré-amp: compressor e drive veem a guitarra depois do gate
+        // (o gate limpa o ruído antes de qualquer ganho).
+        y = self.comp.process(y);
+        y = self.drive.process(y);
         // Ganho do amp antes do modelo (drive) e nível depois da EQ.
         y *= 10.0f32.powf(self.amp_gain_db / 20.0);
         if self.amp_on {
@@ -202,6 +213,8 @@ impl Chain {
     /// Atualiza taxa de amostragem (filtros dependentes). Motor amX segue 44100.
     pub fn set_sr(&mut self, sr: f32) {
         for l in self.lanes.iter_mut() {
+            l.comp.set_sr(sr);
+            l.drive.set_sr(sr);
             l.eq.update(sr);
             let (lo, hi) = (l.cab_lo, l.cab_hi);
             l.update_cab_filters(lo, hi, sr);

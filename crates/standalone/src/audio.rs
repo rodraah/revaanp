@@ -20,7 +20,7 @@ use cpal::{
     BufferSize, DeviceId, FromSample, HostId, Sample, SampleFormat, SizedSample, Stream,
     StreamConfig,
 };
-use revaanp_dsp::{Chain, Lane, Model, RoomMode, RoomSize, ENGINE_SR};
+use revaanp_dsp::{Chain, Flavour, Lane, Model, RoomMode, RoomSize, ENGINE_SR};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -331,6 +331,14 @@ pub struct LaneParams {
     pub amp_on: bool,
     pub amp_gain_db: f32,
     pub amp_level_db: f32,
+    pub comp_on: bool,
+    pub comp_amount: f32,
+    pub comp_level_db: f32,
+    pub drive_on: bool,
+    pub drive_gain: f32,
+    pub drive_tone: f32,
+    pub drive_volume_db: f32,
+    pub drive_flavour: Flavour,
     pub eq_low_freq: f32,
     pub eq_low_gain: f32,
     pub eq_mid_freq: f32,
@@ -390,6 +398,14 @@ impl Params {
                 amp_on: l.amp_on,
                 amp_gain_db: l.amp_gain_db,
                 amp_level_db: l.amp_level_db,
+                comp_on: l.comp.on,
+                comp_amount: l.comp.amount,
+                comp_level_db: l.comp.level_db,
+                drive_on: l.drive.on,
+                drive_gain: l.drive.gain,
+                drive_tone: l.drive.tone(),
+                drive_volume_db: l.drive.volume_db,
+                drive_flavour: l.drive.flavour,
                 eq_low_freq: l.eq.low_freq,
                 eq_low_gain: l.eq.low_gain,
                 eq_mid_freq: l.eq.mid_freq,
@@ -498,6 +514,14 @@ fn apply_params(dst: &mut Chain, p: &Params) {
         d.amp_on = s.amp_on;
         d.amp_gain_db = s.amp_gain_db;
         d.amp_level_db = s.amp_level_db;
+        d.comp.on = s.comp_on;
+        d.comp.amount = s.comp_amount;
+        d.comp.level_db = s.comp_level_db;
+        d.drive.on = s.drive_on;
+        d.drive.gain = s.drive_gain;
+        d.drive.volume_db = s.drive_volume_db;
+        d.drive.flavour = s.drive_flavour;
+        d.drive.set_tone(s.drive_tone);
         d.eq.low_freq = s.eq_low_freq;
         d.eq.low_gain = s.eq_low_gain;
         d.eq.mid_freq = s.eq_mid_freq;
@@ -1255,6 +1279,38 @@ pub fn print_device_list() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// O snapshot (`Params`/`LaneParams`) é um espelho manual do `Chain`: se
+    /// um campo novo não entrar aqui, o standalone nunca o aplica no motor.
+    #[test]
+    fn snapshot_espelha_os_pedais() {
+        let mut src = Chain::new();
+        for l in src.lanes.iter_mut() {
+            l.comp.on = true;
+            l.comp.amount = 0.75;
+            l.comp.level_db = 4.5;
+            l.drive.on = true;
+            l.drive.gain = 0.9;
+            l.drive.volume_db = -3.0;
+            l.drive.flavour = Flavour::Screamer;
+            l.drive.set_tone(0.15);
+        }
+
+        let p = Params::from_chain(&src);
+        let mut dst = Chain::new();
+        apply_params(&mut dst, &p);
+
+        let l = &dst.lanes[0];
+        assert!(l.comp.on && (l.comp.amount - 0.75).abs() < 1e-6);
+        assert!((l.comp.level_db - 4.5).abs() < 1e-6);
+        assert!(l.drive.on && (l.drive.gain - 0.9).abs() < 1e-6);
+        assert!((l.drive.volume_db + 3.0).abs() < 1e-6);
+        assert_eq!(l.drive.flavour, Flavour::Screamer);
+        assert!((l.drive.tone() - 0.15).abs() < 1e-6);
+        // A segunda via vai junto (mesmo snapshot escalar).
+        assert!(dst.lanes[1].comp.on && dst.lanes[1].drive.on);
+        assert_eq!(dst.lanes[1].drive.flavour, Flavour::Screamer);
+    }
 
     #[test]
     fn ring_fifo_ordem_e_cheio() {
