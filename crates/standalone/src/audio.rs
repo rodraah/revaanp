@@ -884,7 +884,14 @@ fn pick_channels(
     Err(format!("taxa de {rate} Hz não suportada pelo dispositivo"))
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Taxas e canais que o callback de saída precisa (agrupados p/ a assinatura
+/// não passar do limite do clippy).
+struct StreamSpec {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+}
+
 fn build_output(
     device: &cpal::Device,
     fmt: SampleFormat,
@@ -892,10 +899,13 @@ fn build_output(
     shared: &Arc<Shared>,
     ring: &Arc<FrameRing>,
     cmds: &Arc<CmdQueue>,
-    in_rate: u32,
-    out_rate: u32,
-    channels: usize,
+    spec: StreamSpec,
 ) -> Result<Stream, String> {
+    let StreamSpec {
+        in_rate,
+        out_rate,
+        channels,
+    } = spec;
     // Cada braço monomorfiza o callback p/ o tipo de amostra do device; o
     // `EngineState` é movido p/ dentro do closure (dono exclusivo).
     macro_rules! arm {
@@ -1010,7 +1020,17 @@ pub fn connect(
     let ring = Arc::new(FrameRing::with_capacity(in_rate as usize));
     let cmds = Arc::new(CmdQueue::new());
     let out_stream = build_output(
-        &out_dev, out_fmt, out_cfg, &shared, &ring, &cmds, in_rate, out_rate, out_ch,
+        &out_dev,
+        out_fmt,
+        out_cfg,
+        &shared,
+        &ring,
+        &cmds,
+        StreamSpec {
+            in_rate,
+            out_rate,
+            channels: out_ch,
+        },
     )
     .map_err(|e| format!("saída ({}): {e}", out_sel.display))?;
 
