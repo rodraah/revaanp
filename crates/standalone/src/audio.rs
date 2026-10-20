@@ -884,7 +884,7 @@ fn pick_channels(
     Err(format!("taxa de {rate} Hz não suportada pelo dispositivo"))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_output(
     device: &cpal::Device,
     fmt: SampleFormat,
