@@ -6,7 +6,7 @@
 use egui::{Context, Ui};
 use icons::{Icon, IconButton};
 use revaanp_dsp::{Chain, Gen, Model};
-use revaanp_preset::{Preset, PresetStore};
+use revaanp_preset::{Preset, PresetStore, RecentStore};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -61,6 +61,8 @@ pub struct Rig {
     pub screen: Screen,
     pub amp_label: String,
     pub ir_label: String,
+    /// Últimos amps/IRs escolhidos (persistidos entre sessões).
+    pub recent: RecentStore,
     undo: Vec<Snap>,
     redo: Vec<Snap>,
     clean: Preset, // estado no momento do último push (p/ coalescer undo)
@@ -112,7 +114,9 @@ fn spawn_pick(kind: PickKind) -> PickJob {
 impl Rig {
     pub fn new() -> Self {
         let store = PresetStore::new().unwrap_or_else(|_| PresetStore::empty());
-        Self::with_store(store)
+        let mut r = Self::with_store(store);
+        r.recent = RecentStore::new();
+        r
     }
 
     /// `Rig` vazio, sem tocar no diretório de config do usuário. Para testes
@@ -133,6 +137,7 @@ impl Rig {
             screen: Screen::Amp,
             amp_label: "(nenhum)".into(),
             ir_label: "(nenhum)".into(),
+            recent: RecentStore::empty(),
             undo: Vec::new(),
             redo: Vec::new(),
             clean: current,
@@ -248,6 +253,7 @@ impl Rig {
                 self.current.amp_path = path.to_string();
                 self.amp_label = format!("{:?} {}", gen, short_name(path));
                 self.refresh_amp_dir(path);
+                self.remember_amp(path);
                 self.status = "amp ok".into();
                 true
             }
@@ -271,6 +277,7 @@ impl Rig {
                 self.current.ir_path = path.to_string();
                 self.ir_label = short_name(path).to_string();
                 self.refresh_ir_dir(path);
+                self.remember_ir(path);
                 self.status = format!("ir ok ({} taps)", taps.len());
                 true
             }
@@ -297,6 +304,18 @@ impl Rig {
             .iter()
             .position(|p| p == path)
             .unwrap_or(0);
+    }
+
+    /// Guarda o amp na lista de recentes. Falha de escrita é best-effort: a
+    /// lista é conveniência, não pode impedir o amp de tocar.
+    fn remember_amp(&mut self, path: &str) {
+        self.recent.push_amp(path);
+        let _ = self.recent.save();
+    }
+
+    fn remember_ir(&mut self, path: &str) {
+        self.recent.push_ir(path);
+        let _ = self.recent.save();
     }
 
     pub fn browse_amp(&mut self, dir: i32) {
@@ -637,6 +656,65 @@ mod tests {
         assert!(r.status.starts_with("amp:"), "status={}", r.status);
         assert_eq!(r.undo.len(), undo_antes + 1);
     }
+
+    /// Um WAV PCM16 mono minúsculo, só para exercitar a carga de IR.
+    fn tiny_wav(path: &std::path::Path) {
+        let frames = 8u32;
+        let data_len = frames * 2;
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&(36 + data_len).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&1u16.to_le_bytes()); // mono
+        v.extend_from_slice(&44100u32.to_le_bytes());
+        v.extend_from_slice(&(44100u32 * 2).to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&16u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&data_len.to_le_bytes());
+        for i in 0..frames as i16 {
+            v.extend_from_slice(&(i * 1000).to_le_bytes());
+        }
+        std::fs::write(path, v).unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let since = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("revaanp_ui_{tag}_{}_{}", std::process::id(), since))
+    }
+
+    /// Carregar amp/IR alimenta a lista de recentes — e a lista é do Rig, não
+    /// do preset (sobrevive à troca de preset).
+    #[test]
+    fn carregar_amp_e_ir_lembra_nos_recentes() {
+        let dir = temp_dir("recent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let amp = dir.join("teste.am3");
+        std::fs::write(&amp, vec![0u8; 256]).unwrap();
+        let ir = dir.join("teste.wav");
+        tiny_wav(&ir);
+
+        let mut r = rig_for_test();
+        let amp_s = amp.to_string_lossy().to_string();
+        let ir_s = ir.to_string_lossy().to_string();
+        assert!(r.load_amp(&amp_s), "status={}", r.status);
+        assert!(r.load_ir(&ir_s), "status={}", r.status);
+        assert_eq!(r.recent.recent.amps, [amp_s]);
+        assert_eq!(r.recent.recent.irs, [ir_s]);
+
+        // As duas telas desenham com o menu preenchido.
+        let ctx = Context::default();
+        for screen in [Screen::Amp, Screen::Cab] {
+            r.screen = screen;
+            let _ = ctx.run(Default::default(), |ctx| show(ctx, &mut r));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn sib_files(path: &str, exts: &[&str]) -> Vec<String> {
@@ -775,6 +853,39 @@ fn screen_prefx(ui: &mut Ui, r: &mut Rig) {
     });
 }
 
+/// Menu com os últimos amps/IRs escolhidos (no máximo 5, persistidos entre
+/// sessões em `recent.json`). O item atual fica marcado.
+fn recent_menu(ui: &mut Ui, r: &mut Rig, kind: PickKind) {
+    let (paths, current) = match kind {
+        PickKind::Amp => (r.recent.recent.amps.clone(), r.current.amp_path.clone()),
+        PickKind::Ir => (r.recent.recent.irs.clone(), r.current.ir_path.clone()),
+    };
+    ui.menu_button("Recentes", |ui| {
+        if paths.is_empty() {
+            ui.label("(nenhum ainda)");
+            return;
+        }
+        for path in &paths {
+            let resp = ui
+                .selectable_label(*path == current, short_name(path))
+                .on_hover_text(path);
+            if resp.clicked() {
+                ui.close_menu();
+                r.push_undo();
+                match kind {
+                    PickKind::Amp => {
+                        r.load_amp(path);
+                    }
+                    PickKind::Ir => {
+                        r.load_ir(path);
+                    }
+                }
+                break;
+            }
+        }
+    });
+}
+
 fn screen_amp(ui: &mut Ui, r: &mut Rig) {
     ui.heading("Amplificador");
     let busy = r.picking();
@@ -791,6 +902,7 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
         if ui.add_enabled(!busy, egui::Button::new("Carregar…")).clicked() {
             r.start_pick(PickKind::Amp);
         }
+        recent_menu(ui, r, PickKind::Amp);
         if busy {
             ui.spinner();
         }
@@ -835,6 +947,7 @@ fn screen_cab(ui: &mut Ui, r: &mut Rig) {
         if ui.add_enabled(!busy, egui::Button::new("Carregar…")).clicked() {
             r.start_pick(PickKind::Ir);
         }
+        recent_menu(ui, r, PickKind::Ir);
         if busy {
             ui.spinner();
         }

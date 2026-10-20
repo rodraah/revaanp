@@ -518,6 +518,104 @@ impl PresetStore {
     }
 }
 
+/// Quantos amps/IRs recentes são lembrados.
+pub const RECENT_MAX: usize = 5;
+
+/// Últimos amps/IRs escolhidos.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Recent {
+    #[serde(default)]
+    pub amps: Vec<String>,
+    #[serde(default)]
+    pub irs: Vec<String>,
+}
+
+/// Lista de recentes com persistência própria (`config_dir()/recent.json`).
+///
+/// Fica fora dos presets de propósito: o preset guarda o rig, enquanto os
+/// recentes são do usuário e valem entre presets, projetos e sessões.
+#[derive(Debug)]
+pub struct RecentStore {
+    pub recent: Recent,
+    path: Option<PathBuf>,
+}
+
+impl RecentStore {
+    /// Sem disco (testes e fallback quando não há diretório de config).
+    pub fn empty() -> Self {
+        Self {
+            recent: Recent::default(),
+            path: None,
+        }
+    }
+
+    /// Carrega do disco; arquivo ausente ou corrompido vira lista vazia.
+    pub fn new() -> Self {
+        match recent_path() {
+            Some(path) => Self::from_file(path),
+            None => Self::empty(),
+        }
+    }
+
+    /// Lê de um caminho específico (também usado nos testes).
+    pub fn from_file(path: PathBuf) -> Self {
+        let recent = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        Self {
+            recent,
+            path: Some(path),
+        }
+    }
+
+    /// Grava a lista (best-effort: sem caminho, não faz nada).
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_string_pretty(&self.recent)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        std::fs::write(path, json)
+    }
+
+    pub fn push_amp(&mut self, path: &str) {
+        push_recent(&mut self.recent.amps, path);
+    }
+
+    pub fn push_ir(&mut self, path: &str) {
+        push_recent(&mut self.recent.irs, path);
+    }
+}
+
+impl Default for RecentStore {
+    /// Mesmo que [`RecentStore::empty`]: `new()` vai ao disco, o `Default` não.
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Põe no topo, sem duplicar, mantendo no máximo [`RECENT_MAX`].
+fn push_recent(list: &mut Vec<String>, path: &str) {
+    let path = path.trim();
+    if path.is_empty() {
+        return;
+    }
+    list.retain(|p| p != path);
+    list.insert(0, path.to_string());
+    list.truncate(RECENT_MAX);
+}
+
+/// Caminho do arquivo (`config_dir()/recent.json`).
+pub fn recent_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "revaanp", "Revaanp")
+        .map(|d| d.config_dir().join("recent.json"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,5 +788,54 @@ mod tests {
         let name = store.factory[0].name.clone();
         let err = store.delete_user(&name).expect_err("deveria falhar");
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn recentes_dedupam_e_guardam_so_cinco() {
+        let mut r = RecentStore::empty();
+        for n in 1..=7 {
+            r.push_amp(&format!("/amps/{n}.am3"));
+        }
+        assert_eq!(r.recent.amps.len(), RECENT_MAX);
+        assert_eq!(r.recent.amps[0], "/amps/7.am3");
+
+        // Repetir um caminho sobe ele para o topo, sem duplicar.
+        r.push_amp("/amps/3.am3");
+        assert_eq!(r.recent.amps[0], "/amps/3.am3");
+        assert_eq!(r.recent.amps.len(), RECENT_MAX);
+        assert_eq!(
+            r.recent.amps.iter().filter(|p| *p == "/amps/3.am3").count(),
+            1
+        );
+
+        r.push_ir("/irs/a.wav");
+        assert_eq!(r.recent.irs, ["/irs/a.wav"]);
+
+        // Caminho vazio não entra na lista.
+        r.push_amp("   ");
+        assert_eq!(r.recent.amps.len(), RECENT_MAX);
+    }
+
+    #[test]
+    fn recentes_vao_e_voltam_do_disco() {
+        let path = unique_temp_dir().join("recent.json");
+        let mut r = RecentStore::from_file(path.clone());
+        r.push_amp("/amps/a.am3");
+        r.push_ir("/irs/b.wav");
+        r.save().expect("salvar recentes");
+
+        let back = RecentStore::from_file(path.clone());
+        assert_eq!(back.recent, r.recent);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn recentes_corrompidos_viram_lista_vazia() {
+        let path = unique_temp_dir().join("recent.json");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ isso não é json").unwrap();
+        let r = RecentStore::from_file(path.clone());
+        assert_eq!(r.recent, Recent::default());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }
