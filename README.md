@@ -1,18 +1,63 @@
 # Revaanp
 
-Amp de guitarra ANN em Rust: DSP amX nativo, app standalone e plugin VST3/CLAP.
-O MVP foca Linux e na cadeia `AMP → IR/EQ → Delay → Reverb`.
+Revaanp is a guitar rig written in pure Rust: a native amX (ANN) amp engine, a
+standalone live app (CPAL + eframe/egui), and a VST3/CLAP plugin (nih-plug). It
+is one complete guitar chain, not a suite of separate plugins. Linux is the
+current target; Windows and macOS are planned.
 
-## Estado
+Signal flow:
 
-- DSP AM2/AM3/AM4/AM5 portado para Rust em `crates/dsp`.
-- Presets JSON de usuário/fábrica em `crates/preset`.
-- UI egui compartilhada em `crates/ui`.
-- Standalone CPAL/eframe em `crates/standalone`.
-- Plugin VST3/CLAP nih-plug em `crates/plugin`.
-- O C legado não faz parte do build; a dependência nih-plug é fixada por revisão Git.
+```
+gate → comp → drive → AMP (amX) → EQ → CAB (IR + cuts + room) → delay → reverb
+```
 
-## Build e testes
+The amp/IR core is mono by default; stereo mode opens two independent lanes.
+The ambience stage (delay and reverb) is always stereo.
+
+## Features
+
+- **Amp engine:** amX models AM2–AM5 ported to Rust in `crates/dsp`. The legacy
+  C code is not part of the build.
+- **Gate and pre-amp pedals:** noise gate, compressor (amount and level, with
+  fixed attack/release tuned for guitar), and drive with Transparent and
+  Screamer flavours.
+- **Amp:** gain, 3-band semi-parametric EQ, and output level.
+- **Cab:** IR loader, low-cut/high-cut, and a post-cab room ambience send with
+  Small, Medium, and Large room sizes.
+- **Delay:** free or tempo-synced time (the plugin follows the host BPM; the
+  standalone keeps its own tempo), ping-pong, feedback, mix, tone, and tap
+  tempo (150–3000 ms).
+- **Reverb:** Hall and Plate modes with mix, predelay, decay, and low/high cuts.
+- **Utility bar:** input and output levels, gate threshold, mono/stereo,
+  undo/redo, and Lock amp/IR (keeps the current amp and IR when changing
+  presets).
+- **Presets:** three built-in factory presets plus user presets stored as JSON
+  on disk, with save, save as, delete, favorite, and previous/next. Factory
+  presets are protected and ship without amp or IR files.
+- **Recent files:** the last five amps and the last five IRs are remembered
+  across sessions and can be recalled from the Amp and Cab screens.
+- **Shared UI:** the standalone app and the plugin editor use the same egui 0.31
+  interface (`crates/ui`).
+- **Standalone:** remembers the audio setup (devices, rate, buffer) and
+  reconnects on startup. Input and output may use different devices.
+- **Plugin:** knob and switch parameters are exposed to the host for automation
+  and project recall; amp/IR paths and file data live in the plugin's extra
+  state.
+
+## Repository layout
+
+| Crate | Responsibility |
+|---|---|
+| `crates/dsp` | amX engine, effects, and the full chain. No external dependencies. |
+| `crates/preset` | `Preset`, factory/user `PresetStore`, and `RecentStore`. |
+| `crates/ui` | `Rig` state and the shared `show(ctx, rig)` egui UI. |
+| `crates/standalone` | eframe/CPAL app: device setup, streams, lock-free ring, resampling. |
+| `crates/plugin` | nih-plug VST3/CLAP parameters and egui editor. |
+
+## Build and test
+
+Requires Rust 1.89 or newer (the workspace `rust-version`). `Cargo.lock` is
+tracked for reproducible builds.
 
 ```sh
 cargo test --workspace
@@ -20,11 +65,33 @@ cargo build --workspace
 cargo run -p revaanp-standalone
 ```
 
-O standalone abre primeiro a tela de configuração de áudio. Escolha entrada,
-saída, taxa e buffer antes de conectar. CPAL usa os dispositivos ALSA/Pulse/
-PipeWire disponíveis no sistema.
+On first launch the standalone opens the audio setup screen: choose input,
+output, sample rate, and buffer size, then connect. Later launches reuse the
+saved configuration. CPAL uses the ALSA, PulseAudio, or PipeWire devices
+available on the system.
 
-## VST3 / CLAP no Linux
+Headless diagnostics:
+
+```sh
+cargo run -p revaanp-standalone -- --list-devices
+cargo run -p revaanp-standalone -- --smoke-test 300
+```
+
+`--list-devices` prints hosts, devices, and supported rates. `--smoke-test
+[ms]` connects the default devices, plays the test tone, and reports
+`in_drop`, `in_hold`, `resync`, and `err` — useful for audio troubleshooting
+without opening a window.
+
+To inspect the shared UI without touching the audio setup or your
+configuration:
+
+```sh
+cargo run -p revaanp-standalone --example preview_ui
+```
+
+It opens an empty test rig and closes after 8 seconds.
+
+## VST3 / CLAP on Linux
 
 ```sh
 scripts/bundle-vst3.sh
@@ -32,25 +99,42 @@ mkdir -p ~/.vst3
 cp -a target/release/bundled/revaanp-plugin.vst3 ~/.vst3/
 ```
 
-O `.so` também exporta CLAP; para instalar esse formato, copie-o para
-`~/.clap/revaanp.clap` (bundle CLAP no Linux é o próprio arquivo).
+The generated `.so` also exports CLAP. To install that format, copy it to
+`~/.clap/revaanp.clap` (on Linux the CLAP bundle is the file itself).
 
-O build plugin/standalone mantém a UI egui 0.31 compartilhada. O DSP amX roda
-internamente a 44.1 kHz; o plugin e o standalone convertem para a taxa do host.
+The plugin and standalone share the same egui 0.31 UI. The DSP engine always
+runs at 44.1 kHz (`ENGINE_SR`); the plugin and standalone resample to and from
+the host/device rate with linear interpolation and per-channel state.
 
-## Smoke test VST3
+On Linux, user presets, the audio setup, and the recent-files list live under
+`~/.config/revaanp/` (`presets/*.json`, `audio.json`, `recent.json`).
 
-O exemplo usa `vst3-host` como dependência de desenvolvimento, carrega o bundle,
-renderiza 2 s de senoide e valida saída finita/não-silenciosa:
+## Plugin smoke test
+
+With the VST3 bundle built, the `host_smoke` example loads it in a real host
+and validates rendering at 44.1, 48, 88.2, 96, and 192 kHz, blocks larger than
+the declared buffer size, and state save/load:
 
 ```sh
 cargo run -p revaanp-plugin --example host_smoke --release -- \
   target/release/bundled/revaanp-plugin.vst3
 ```
 
-## Próximas etapas
+It prints `SMOKE OK` on success.
 
-O Tap Tempo define o tempo manual do Delay com dois toques (150–3000 ms).
-O MVP não inclui transpose, tags, busca avançada de presets nem edição/automação
-de todos os parâmetros na interface do host. O plugin foi validado pelo smoke
-test e requer confirmação visual/sonora em DAWs Linux e depois macOS/Windows.
+## Roadmap
+
+- Remember the current rig (amp, IR, and preset) between standalone sessions;
+  the audio setup already persists.
+- Transpose (−12 to +12 semitones) and a tuner.
+- Factory preset content and a fuller preset browser (tags and search).
+- UI revamp; the phase plan and design notes are in `docs/UI.md`. The current
+  UI is tab-based.
+- Effect quality pass on delay, reverb, and drive.
+- Visual and audio confirmation in Linux DAWs; the plugin is currently
+  validated by the host smoke test.
+
+## License
+
+MIT. Bundled fonts are licensed under the SIL Open Font License; see
+`crates/ui/assets/fonts/OFL.txt`.
