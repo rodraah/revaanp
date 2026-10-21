@@ -1,9 +1,10 @@
 //! revaanp-dsp: motor amX + IR + efeitos. Puro Rust, sem dependências.
+//! `Model` carrega `.amXData` (header de 60 B validado) e payloads crus.
 pub mod amx;
 pub mod chain;
 pub mod fx;
 
-pub use amx::{Gen, LoadError, Model};
+pub use amx::{Gen, Header, HeaderWarning, LoadError, Model};
 pub use chain::{Ambience, CabParams, Chain, Lane, UtilParams};
 pub use fx::{
     Biquad, Comp, Delay, Drive, Flavour, Gate, Ir, Reverb, Room, RoomMode, RoomSize, SemiEq,
@@ -16,16 +17,44 @@ pub const ENGINE_SR: f32 = 44100.0;
 mod tests {
     use super::*;
 
+    fn put_f32(b: &mut [u8], off: usize, value: f32) {
+        b[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
     fn blob_am2() -> Vec<u8> {
-        // .am2Data sintético: mágica AM2 + payload determinístico
+        // .am2Data sintético: header válido + payload determinístico
         let mut b = vec![0u8; 6204];
-        b[0] = 0x41;
-        b[1] = 0x4D;
-        b[2] = 0x32;
+        b[0..4].copy_from_slice(b"AM2\0");
+        b[18] = 100; // mix
+        b[19] = 100; // level
+        b[20] = 60; // gain_max
+        b[21] = 30; // gain_min
+        for (i, v) in [100.0f32, -6.0, 6.0, 2000.0, -6.0, 6.0, 4000.0, -6.0, 6.0]
+            .iter()
+            .enumerate()
+        {
+            put_f32(&mut b, 24 + 4 * i, *v);
+        }
         // payload: rampa senoidal determinística
         for i in 0..1536 {
             let v = ((i as f32) * 0.013).sin() * 0.4;
-            b[60 + 4 * i..60 + 4 * i + 4].copy_from_slice(&v.to_le_bytes());
+            put_f32(&mut b, 60 + 4 * i, v);
+        }
+        b
+    }
+
+    fn blob_am4() -> Vec<u8> {
+        let mut b = vec![0u8; 7868];
+        b[0..4].copy_from_slice(b"AM4\0");
+        b[18] = 100;
+        b[19] = 100;
+        b[20] = 60;
+        b[21] = 30;
+        for (i, v) in [100.0f32, -6.0, 6.0, 2000.0, -6.0, 6.0, 4000.0, -6.0, 6.0]
+            .iter()
+            .enumerate()
+        {
+            put_f32(&mut b, 24 + 4 * i, *v);
         }
         b
     }
@@ -34,15 +63,219 @@ mod tests {
     fn parse_ok() {
         let m = Model::load_amxdata(&blob_am2()).unwrap();
         assert_eq!(m.generation(), Gen::Am2);
+        assert_eq!(m.mix(), 100);
+        assert_eq!(m.level(), 100);
+        assert_eq!(m.gain_min(), 30);
+        assert_eq!(m.gain_max(), 60);
+        assert_eq!(m.name_str(), "");
+        assert!(!m.magic_repaired());
+        assert!(m.warnings().contains(&HeaderWarning::EmptyName));
     }
 
     #[test]
     fn bad_magic() {
         let mut b = blob_am2();
-        b[0] = 0xFF;
+        b[0..4].copy_from_slice(&[0xff; 4]);
         assert!(matches!(
             Model::load_amxdata(&b),
             Err(LoadError::BadMagic(_))
+        ));
+    }
+
+    #[test]
+    fn header_de_14_bytes_e_campos() {
+        let mut b = blob_am2();
+        b[4..13].copy_from_slice(b"DarkGlass");
+        b[19] = 130;
+        b[20] = 80;
+        b[21] = 30;
+        let m = Model::load_amxdata(&b).unwrap();
+        assert_eq!(m.name_str(), "DarkGlass");
+        assert_eq!(&m.name()[..9], b"DarkGlass");
+        assert_eq!(m.level(), 130);
+        assert_eq!(m.gain_max(), 80);
+        assert_eq!(m.gain_min(), 30);
+        assert_eq!(
+            m.bands(),
+            &[100.0, -6.0, 6.0, 2000.0, -6.0, 6.0, 4000.0, -6.0, 6.0]
+        );
+    }
+
+    #[test]
+    fn magic_corrompido_do_am2converter_carrega_como_am2() {
+        let mut b = blob_am2();
+        b[0] = 0;
+        b[1] = 0;
+        b[2] = 0x32;
+        b[3] = 0;
+        let mut reparado = Model::load_amxdata(&b).unwrap();
+        assert_eq!(reparado.generation(), Gen::Am2);
+        assert!(reparado.magic_repaired());
+        assert!(reparado
+            .warnings()
+            .contains(&HeaderWarning::RepairedMagic));
+
+        let mut limpo = Model::load_amxdata(&blob_am2()).unwrap();
+        for i in 0..1000 {
+            let x = (i as f32 * 0.02).sin() * 0.3;
+            assert_eq!(limpo.process(x), reparado.process(x));
+        }
+    }
+
+    #[test]
+    fn magic_danificado_2f0b_carrega_como_am2() {
+        let mut b = blob_am2();
+        b[0] = 0x2f;
+        b[1] = 0x0b;
+        let m = Model::load_amxdata(&b).unwrap();
+        assert_eq!(m.generation(), Gen::Am2);
+        assert!(m.magic_repaired());
+    }
+
+    #[test]
+    fn am3_usa_o_mesmo_payload_de_am2() {
+        let mut b = blob_am2();
+        b[2] = b'3';
+        let m = Model::load_amxdata(&b).unwrap();
+        assert_eq!(m.generation(), Gen::Am3);
+        assert_eq!(m.mix(), 100);
+    }
+
+    #[test]
+    fn load_raw_usa_header_padrao() {
+        let b = blob_am2();
+        let m = Model::load_raw(&b[60..], Gen::Am2).unwrap();
+        assert_eq!(m.generation(), Gen::Am2);
+        assert_eq!(m.header(), &Header::default());
+        assert_eq!(m.name_str(), "");
+    }
+
+    #[test]
+    fn rejeita_tamanho_errado() {
+        let mut b = blob_am2();
+        b.truncate(6200);
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::BadSize { .. })
+        ));
+    }
+
+    #[test]
+    fn rejeita_reservado_nao_zero() {
+        let mut b = blob_am2();
+        b[22] = 1;
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::BadReserved(_))
+        ));
+    }
+
+    #[test]
+    fn rejeita_mix_acima_de_100() {
+        let mut b = blob_am2();
+        b[18] = 101;
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::BadMix(101))
+        ));
+    }
+
+    #[test]
+    fn rejeita_gain_min_maior_que_max() {
+        let mut b = blob_am2();
+        b[20] = 30;
+        b[21] = 60;
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::BadGainRange { min: 60, max: 30 })
+        ));
+    }
+
+    #[test]
+    fn rejeita_eq_fora_da_faixa() {
+        let mut b = blob_am2();
+        put_f32(&mut b, 24, 0.0);
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::BadEqFreq { band: 1, .. })
+        ));
+
+        let mut b = blob_am2();
+        put_f32(&mut b, 28, 10.0);
+        put_f32(&mut b, 32, -10.0);
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::BadEqRange { band: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn rejeita_nome_invalido() {
+        let mut b = blob_am2();
+        b[4..18].fill(b'A');
+        assert!(matches!(Model::load_amxdata(&b), Err(LoadError::BadName)));
+
+        let mut b = blob_am2();
+        b[4] = 0x01;
+        assert!(matches!(Model::load_amxdata(&b), Err(LoadError::BadName)));
+    }
+
+    #[test]
+    fn rejeita_payload_nao_finito_ou_absurdo() {
+        let mut b = blob_am2();
+        put_f32(&mut b, 60, f32::NAN);
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::BadPayload { .. })
+        ));
+
+        let mut b = blob_am2();
+        put_f32(&mut b, 60, 2048.0);
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::PayloadTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn detecta_lmt_de_am2() {
+        let mut b = blob_am2();
+        b.extend_from_slice(b"LMT\0");
+        for _ in 0..16 {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        let m = Model::load_amxdata(&b).unwrap();
+        assert!(m.is_lmt());
+        assert!(m.warnings().contains(&HeaderWarning::LmtPresent));
+    }
+
+    #[test]
+    fn detecta_lmt_de_am4_no_offset_certo() {
+        let base = blob_am4();
+        let m = Model::load_amxdata(&base).unwrap();
+        assert_eq!(m.generation(), Gen::Am4);
+        assert!(!m.is_lmt());
+
+        let mut b = base;
+        b.extend_from_slice(b"LMT\0");
+        for _ in 0..16 {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        let m = Model::load_amxdata(&b).unwrap();
+        assert!(m.is_lmt());
+        assert!(m.warnings().contains(&HeaderWarning::LmtPresent));
+    }
+
+    #[test]
+    fn lmt_sem_marcador_e_rejeitado() {
+        let mut b = blob_am2();
+        b.extend_from_slice(b"XXX\0");
+        for _ in 0..16 {
+            b.extend_from_slice(&0.0f32.to_le_bytes());
+        }
+        assert!(matches!(
+            Model::load_amxdata(&b),
+            Err(LoadError::LmtIncomplete)
         ));
     }
 

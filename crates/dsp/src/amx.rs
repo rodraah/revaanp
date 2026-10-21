@@ -1,5 +1,6 @@
 //! Motor amX (ANN) portado 1:1 de `anndsp.c` (RE de AnnLab.exe).
 //! Gerações AM2/AM3/AM4/AM5, arquivos legacy + crus + LMT estrutural.
+//! O header de 60 B do `.amXData` é lido e validado (ver `Header`).
 //! Nativo a 44100 Hz. Sem dependências.
 use std::fmt;
 
@@ -11,7 +12,16 @@ const C_K: f32 = f32::from_bits(0x3a6de156);
 const C_B0: f32 = f32::from_bits(0x3f7fe8aa);
 const C_B1: f32 = f32::from_bits(0xbf7fe8aa);
 const C_B2: f32 = f32::from_bits(0xbf7fd155);
-const LMT_MARK: u32 = 0x544D4C; // "LMT"
+const LMT_MARK: u32 = 0x0054_4D4C; // "LMT\0"
+
+const MAGIC_AM2: u32 = 0x0032_4D41;
+const MAGIC_AM3: u32 = 0x0033_4D41;
+const MAGIC_AM4: u32 = 0x0034_4D41;
+const MAGIC_AM5: u32 = 0x0035_4D41;
+
+const AM2_AM3_PAYLOAD: usize = 1536;
+const AM4_PAYLOAD: usize = 1952;
+const AM5_MIN_PAYLOAD: usize = 2976;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gen {
@@ -21,17 +31,231 @@ pub enum Gen {
     Am5,
 }
 
+/// Header de 60 B do container `.amXData` (60 B + payload f32 LE).
+///
+/// Layout derivado do `am2manager` (Apache-2.0) e da spec de engenharia
+/// reversa do BlackBox: magic (4), nome (14), mix/level/gain_max/gain_min,
+/// reservado (2) e três bandas de EQ `(freq, gain_min, gain_max)` (36).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Header {
+    pub name: [u8; 14],
+    pub mix: u8,
+    pub level: u8,
+    pub gain_max: u8,
+    pub gain_min: u8,
+    /// Três bandas: `(freq, gain_min, gain_max)` por banda.
+    pub bands: [f32; 9],
+    pub warnings: Vec<HeaderWarning>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderWarning {
+    /// Mágica danificada (ex.: `00 00 32 00` do `am2converter`).
+    RepairedMagic,
+    /// Nome vazio (a UI normalmente usa o nome do arquivo).
+    EmptyName,
+    /// Bytes não-zero depois do terminador do nome.
+    NameTrailingBytes,
+    /// A faixa de ganho da banda (1-based) não inclui 0 dB.
+    EqRangeDoesNotBracketZero(usize),
+    /// As três frequências de EQ não estão em ordem crescente.
+    EqFrequenciesNotAscending,
+    /// O bloco de runtime `LMT` está presente.
+    LmtPresent,
+}
+
+impl Default for Header {
+    fn default() -> Self {
+        Self {
+            name: [0; 14],
+            mix: 100,
+            level: 100,
+            gain_max: 60,
+            gain_min: 30,
+            bands: [100.0, -6.0, 6.0, 1000.0, -6.0, 6.0, 4000.0, -6.0, 6.0],
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl Header {
+    /// Nome embutido, cortado no primeiro NUL.
+    pub fn name_str(&self) -> &str {
+        let end = self
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.name.len());
+        std::str::from_utf8(&self.name[..end]).unwrap_or("")
+    }
+
+    pub fn magic_repaired(&self) -> bool {
+        self.warnings.contains(&HeaderWarning::RepairedMagic)
+    }
+
+    fn parse(bytes: &[u8], repaired: bool) -> Result<Self, LoadError> {
+        let mut name = [0u8; 14];
+        name.copy_from_slice(&bytes[4..18]);
+        let nul = name
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or(LoadError::BadName)?;
+        if name[..nul]
+            .iter()
+            .any(|&b| !(0x20..=0x7e).contains(&b))
+        {
+            return Err(LoadError::BadName);
+        }
+
+        let mix = bytes[18];
+        let level = bytes[19];
+        let gain_max = bytes[20];
+        let gain_min = bytes[21];
+        if mix > 100 {
+            return Err(LoadError::BadMix(mix));
+        }
+        if gain_min > gain_max {
+            return Err(LoadError::BadGainRange {
+                min: gain_min,
+                max: gain_max,
+            });
+        }
+        if bytes[22] != 0 || bytes[23] != 0 {
+            return Err(LoadError::BadReserved([bytes[22], bytes[23]]));
+        }
+
+        let mut bands = [0.0f32; 9];
+        for (i, band) in bands.iter_mut().enumerate() {
+            *band = read_f32(bytes, 24 + 4 * i);
+        }
+        for band in 0..3 {
+            let freq = bands[3 * band];
+            let min = bands[3 * band + 1];
+            let max = bands[3 * band + 2];
+            if !freq.is_finite() || freq <= 0.0 || freq >= 22050.0 {
+                return Err(LoadError::BadEqFreq {
+                    band: band + 1,
+                    freq,
+                });
+            }
+            if !min.is_finite() || !max.is_finite() || min > max {
+                return Err(LoadError::BadEqRange {
+                    band: band + 1,
+                    min,
+                    max,
+                });
+            }
+        }
+
+        let mut warnings = Vec::new();
+        if repaired {
+            warnings.push(HeaderWarning::RepairedMagic);
+        }
+        if nul == 0 {
+            warnings.push(HeaderWarning::EmptyName);
+        }
+        if name[nul + 1..].iter().any(|&b| b != 0) {
+            warnings.push(HeaderWarning::NameTrailingBytes);
+        }
+        for band in 0..3 {
+            if bands[3 * band + 1] > 0.0 || bands[3 * band + 2] < 0.0 {
+                warnings.push(HeaderWarning::EqRangeDoesNotBracketZero(band + 1));
+            }
+        }
+        if !(bands[0] < bands[3] && bands[3] < bands[6]) {
+            warnings.push(HeaderWarning::EqFrequenciesNotAscending);
+        }
+
+        Ok(Self {
+            name,
+            mix,
+            level,
+            gain_max,
+            gain_min,
+            bands,
+            warnings,
+        })
+    }
+}
+
+impl fmt::Display for HeaderWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RepairedMagic => write!(f, "mágica corrigida (header danificado)"),
+            Self::EmptyName => write!(f, "nome vazio"),
+            Self::NameTrailingBytes => write!(f, "bytes após o terminador do nome"),
+            Self::EqRangeDoesNotBracketZero(band) => {
+                write!(f, "faixa de ganho da banda {band} não inclui 0 dB")
+            }
+            Self::EqFrequenciesNotAscending => write!(f, "frequências de EQ fora de ordem"),
+            Self::LmtPresent => write!(f, "bloco LMT de runtime presente"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum LoadError {
     TooSmall,
     BadMagic(u32),
+    BadSize {
+        gen: Gen,
+        len: usize,
+    },
+    BadName,
+    BadReserved([u8; 2]),
+    BadMix(u8),
+    BadGainRange {
+        min: u8,
+        max: u8,
+    },
+    BadEqFreq {
+        band: usize,
+        freq: f32,
+    },
+    BadEqRange {
+        band: usize,
+        min: f32,
+        max: f32,
+    },
+    BadPayload {
+        index: usize,
+    },
+    PayloadTooLarge {
+        index: usize,
+        value: f32,
+    },
+    LmtIncomplete,
 }
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LoadError::TooSmall => write!(f, "arquivo pequeno demais"),
-            LoadError::BadMagic(m) => write!(f, "mágica inválida ({:#x})", m),
+            LoadError::BadMagic(m) => write!(f, "mágica inválida ({m:#010x})"),
+            LoadError::BadSize { gen, len } => {
+                write!(f, "tamanho inválido para {gen:?}: {len} bytes")
+            }
+            LoadError::BadName => write!(f, "nome inválido (NUL/ASCII)"),
+            LoadError::BadReserved(r) => {
+                write!(f, "reservado diferente de 00 00 ({:02x} {:02x})", r[0], r[1])
+            }
+            LoadError::BadMix(m) => write!(f, "mix fora de 0..=100 ({m})"),
+            LoadError::BadGainRange { min, max } => {
+                write!(f, "gain_min ({min}) > gain_max ({max})")
+            }
+            LoadError::BadEqFreq { band, freq } => {
+                write!(f, "frequência inválida na banda {band}: {freq}")
+            }
+            LoadError::BadEqRange { band, min, max } => {
+                write!(f, "faixa de ganho inválida na banda {band}: [{min}, {max}]")
+            }
+            LoadError::BadPayload { index } => {
+                write!(f, "payload não finito no índice {index}")
+            }
+            LoadError::PayloadTooLarge { index, value } => {
+                write!(f, "peso fora de |w| < 1024 no índice {index}: {value}")
+            }
+            LoadError::LmtIncomplete => write!(f, "bloco LMT incompleto ou inválido"),
         }
     }
 }
@@ -275,8 +499,7 @@ fn read_f32(b: &[u8], o: usize) -> f32 {
 #[derive(Clone)]
 pub struct Model {
     gen: Gen,
-    name: [u8; 8],
-    bands: [f32; 9],
+    header: Header,
     lut: Vec<f32>,
     lutflag: bool,
     pre_h: Vec<f32>,
@@ -295,11 +518,10 @@ pub struct Model {
 }
 
 impl Model {
-    fn from_payload(gen: Gen, payload: &[f32], name: [u8; 8], bands: [f32; 9], raw: &[u8]) -> Self {
+    fn from_payload(gen: Gen, payload: &[f32], header: Header, raw: &[u8]) -> Self {
         let mut m = Model {
             gen,
-            name,
-            bands,
+            header,
             lut: vec![0.0; LUT_LEN],
             lutflag: gen == Gen::Am4 || gen == Gen::Am5,
             pre_h: Vec::new(),
@@ -337,21 +559,10 @@ impl Model {
                 }
                 m.post_h = tb;
                 m.post_s = vec![0.0; 256];
-                if raw.len() > 6204 + 4 && read_u32(raw, 6204) == LMT_MARK {
-                    m.lmt = true;
-                    m.skip_env = true;
-                    let mut bf = [0.0f32; 16];
-                    for i in 0..16 {
-                        bf[i] = read_f32(raw, 6208 + 4 * i);
-                    }
-                    m.dc = dot16v(&m.lut[0xcc0 / 4..], &bf);
-                    for i in 0..16 {
-                        m.lut[O_DLY + i] = bf[i];
-                    }
-                }
+                apply_lmt(&mut m, raw, 6204);
             }
             Gen::Am4 => {
-                // LUT 497, FIRB 1440, LMT? byte 2048 (+bias 2052)
+                // LUT 497, FIRB 1440
                 lut_build(&mut m.lut, payload, 497, true);
                 let mut pre = vec![0.0f32; 512];
                 for k in 0..8 {
@@ -369,21 +580,10 @@ impl Model {
                 }
                 m.post_h = post;
                 m.post_s = vec![0.0; 512];
-                if raw.len() > 2048 + 4 && read_u32(raw, 2048) == LMT_MARK {
-                    m.lmt = true;
-                    m.skip_env = true;
-                    let mut bf = [0.0f32; 16];
-                    for i in 0..16 {
-                        bf[i] = read_f32(raw, 2052 + 4 * i);
-                    }
-                    m.dc = dot16v(&m.lut[0xcc0 / 4..], &bf);
-                    for i in 0..16 {
-                        m.lut[O_DLY + i] = bf[i];
-                    }
-                }
+                apply_lmt(&mut m, raw, 7868);
             }
             Gen::Am5 => {
-                // LUT 1009, FIRB 1952, LMT? byte 4096 (+bias 4100)
+                // LUT 1009, FIRB 1952 (offset do LMT ainda não confirmado)
                 lut_build(&mut m.lut, payload, 1009, true);
                 let mut pre = vec![0.0f32; 1024];
                 for k in 0..16 {
@@ -401,18 +601,7 @@ impl Model {
                 }
                 m.post_h = post;
                 m.post_s = vec![0.0; 1024];
-                if raw.len() > 4096 + 4 && read_u32(raw, 4096) == LMT_MARK {
-                    m.lmt = true;
-                    m.skip_env = true;
-                    let mut bf = [0.0f32; 16];
-                    for i in 0..16 {
-                        bf[i] = read_f32(raw, 4100 + 4 * i);
-                    }
-                    m.dc = dot16v(&m.lut[0xcc0 / 4..], &bf);
-                    for i in 0..16 {
-                        m.lut[O_DLY + i] = bf[i];
-                    }
-                }
+                apply_lmt(&mut m, raw, 4096);
             }
         }
         m
@@ -420,29 +609,21 @@ impl Model {
 
     /// Carrega `.amXData` (header 60 B + payload f32 LE).
     pub fn load_amxdata(bytes: &[u8]) -> Result<Self, LoadError> {
-        if bytes.len() < 64 {
+        if bytes.len() < 60 {
             return Err(LoadError::TooSmall);
         }
-        let magic = read_u32(bytes, 0);
-        let gen = match magic {
-            0x324D41 => Gen::Am2,
-            0x334D41 => Gen::Am3,
-            0x344D41 => Gen::Am4,
-            0x354D41 => Gen::Am5,
-            m => return Err(LoadError::BadMagic(m)),
-        };
-        let mut name = [0u8; 8];
-        name.copy_from_slice(&bytes[4..12]);
-        let mut bands = [0.0f32; 9];
-        for i in 0..9 {
-            bands[i] = read_f32(bytes, 24 + 4 * i);
-        }
-        let nf = (bytes.len() - 60) / 4;
-        let mut payload = vec![0.0f32; nf];
+        let (gen, repaired) = parse_magic(bytes)?;
+        let nf = data_payload_floats(gen, bytes.len())?;
+        let header = Header::parse(bytes, repaired)?;
+        validate_lmt(gen, bytes)?;
+
+        let mut payload = Vec::with_capacity(nf);
         for i in 0..nf {
-            payload[i] = read_f32(bytes, 60 + 4 * i);
+            let value = read_f32(bytes, 60 + 4 * i);
+            validate_weight(value, i)?;
+            payload.push(value);
         }
-        Ok(Self::from_payload(gen, &payload, name, bands, bytes))
+        Ok(Self::from_payload(gen, &payload, header, bytes))
     }
 
     /// Carrega cru sem header (formato do pedal). Geração explícita.
@@ -450,16 +631,17 @@ impl Model {
         if bytes.len() < 64 {
             return Err(LoadError::TooSmall);
         }
-        let nf = bytes.len() / 4;
-        let mut payload = vec![0.0f32; nf];
+        let nf = raw_payload_floats(gen, bytes.len())?;
+        let mut payload = Vec::with_capacity(nf);
         for i in 0..nf {
-            payload[i] = read_f32(bytes, 4 * i);
+            let value = read_f32(bytes, 4 * i);
+            validate_weight(value, i)?;
+            payload.push(value);
         }
         Ok(Self::from_payload(
             gen,
             &payload,
-            [0; 8],
-            [100.0, -6.0, 6.0, 1000.0, -6.0, 6.0, 4000.0, -6.0, 6.0],
+            Header::default(),
             &[],
         ))
     }
@@ -517,17 +699,168 @@ impl Model {
         self.gen
     }
 
-    pub fn name(&self) -> &[u8; 8] {
-        &self.name
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    pub fn name(&self) -> &[u8; 14] {
+        &self.header.name
+    }
+
+    pub fn name_str(&self) -> &str {
+        self.header.name_str()
     }
 
     pub fn bands(&self) -> &[f32; 9] {
-        &self.bands
+        &self.header.bands
+    }
+
+    pub fn mix(&self) -> u8 {
+        self.header.mix
+    }
+
+    pub fn level(&self) -> u8 {
+        self.header.level
+    }
+
+    pub fn gain_min(&self) -> u8 {
+        self.header.gain_min
+    }
+
+    pub fn gain_max(&self) -> u8 {
+        self.header.gain_max
+    }
+
+    pub fn warnings(&self) -> &[HeaderWarning] {
+        &self.header.warnings
+    }
+
+    pub fn magic_repaired(&self) -> bool {
+        self.header.magic_repaired()
     }
 
     pub fn is_lmt(&self) -> bool {
         self.lmt
     }
+}
+
+fn parse_magic(bytes: &[u8]) -> Result<(Gen, bool), LoadError> {
+    let magic = read_u32(bytes, 0);
+    match magic {
+        MAGIC_AM2 => Ok((Gen::Am2, false)),
+        MAGIC_AM3 => Ok((Gen::Am3, false)),
+        MAGIC_AM4 => Ok((Gen::Am4, false)),
+        MAGIC_AM5 => Ok((Gen::Am5, false)),
+        _ => {
+            // Mágica danificada pelo `am2converter` (ex.: `00 00 32 00`):
+            // o byte 2 preserva o dígito da geração e o byte 3 é NUL.
+            if bytes[3] == 0 && bytes[2].is_ascii_digit() {
+                let gen = match bytes.len() {
+                    6204 | 6272 => Gen::Am2,
+                    7868 | 7936 => Gen::Am4,
+                    len if len >= 60 + 4 * AM5_MIN_PAYLOAD => Gen::Am5,
+                    _ => return Err(LoadError::BadMagic(magic)),
+                };
+                Ok((gen, true))
+            } else {
+                Err(LoadError::BadMagic(magic))
+            }
+        }
+    }
+}
+
+fn data_payload_floats(gen: Gen, len: usize) -> Result<usize, LoadError> {
+    match gen {
+        Gen::Am2 | Gen::Am3 => match len {
+            6204 | 6272 => Ok(AM2_AM3_PAYLOAD),
+            _ => Err(LoadError::BadSize { gen, len }),
+        },
+        Gen::Am4 => match len {
+            7868 | 7936 => Ok(AM4_PAYLOAD),
+            _ => Err(LoadError::BadSize { gen, len }),
+        },
+        Gen::Am5 => {
+            let min = 60 + 4 * AM5_MIN_PAYLOAD;
+            if len >= min && (len - 60).is_multiple_of(4) {
+                Ok((len - 60) / 4)
+            } else {
+                Err(LoadError::BadSize { gen, len })
+            }
+        }
+    }
+}
+
+fn raw_payload_floats(gen: Gen, len: usize) -> Result<usize, LoadError> {
+    match gen {
+        Gen::Am2 | Gen::Am3 => {
+            if len == 4 * AM2_AM3_PAYLOAD {
+                Ok(AM2_AM3_PAYLOAD)
+            } else {
+                Err(LoadError::BadSize { gen, len })
+            }
+        }
+        Gen::Am4 => {
+            if len == 4 * AM4_PAYLOAD {
+                Ok(AM4_PAYLOAD)
+            } else {
+                Err(LoadError::BadSize { gen, len })
+            }
+        }
+        Gen::Am5 => {
+            let min = 4 * AM5_MIN_PAYLOAD;
+            if len >= min && len.is_multiple_of(4) {
+                Ok(len / 4)
+            } else {
+                Err(LoadError::BadSize { gen, len })
+            }
+        }
+    }
+}
+
+fn validate_weight(value: f32, index: usize) -> Result<(), LoadError> {
+    if !value.is_finite() {
+        return Err(LoadError::BadPayload { index });
+    }
+    if value.abs() >= 1024.0 {
+        return Err(LoadError::PayloadTooLarge { index, value });
+    }
+    Ok(())
+}
+
+fn validate_lmt(gen: Gen, bytes: &[u8]) -> Result<(), LoadError> {
+    let offset = match gen {
+        Gen::Am2 | Gen::Am3 if bytes.len() == 6272 => Some(6204),
+        Gen::Am4 if bytes.len() == 7936 => Some(7868),
+        _ => None,
+    };
+    if let Some(offset) = offset {
+        if read_u32(bytes, offset) != LMT_MARK {
+            return Err(LoadError::LmtIncomplete);
+        }
+        for i in 0..16 {
+            if !read_f32(bytes, offset + 4 + 4 * i).is_finite() {
+                return Err(LoadError::LmtIncomplete);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_lmt(m: &mut Model, raw: &[u8], offset: usize) {
+    if raw.len() < offset + 4 + 4 * 16 || read_u32(raw, offset) != LMT_MARK {
+        return;
+    }
+    let mut bf = [0.0f32; 16];
+    for (i, value) in bf.iter_mut().enumerate() {
+        *value = read_f32(raw, offset + 4 + 4 * i);
+    }
+    m.lmt = true;
+    m.skip_env = true;
+    m.dc = dot16v(&m.lut[0xcc0 / 4..], &bf);
+    for (i, value) in bf.iter().enumerate() {
+        m.lut[O_DLY + i] = *value;
+    }
+    m.header.warnings.push(HeaderWarning::LmtPresent);
 }
 
 fn dot16v(a: &[f32], b: &[f32]) -> f32 {

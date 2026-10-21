@@ -695,7 +695,7 @@ mod tests {
         let dir = temp_dir("recent");
         std::fs::create_dir_all(&dir).unwrap();
         let amp = dir.join("teste.am3");
-        std::fs::write(&amp, vec![0u8; 256]).unwrap();
+        std::fs::write(&amp, vec![0u8; 6144]).unwrap();
         let ir = dir.join("teste.wav");
         tiny_wav(&ir);
 

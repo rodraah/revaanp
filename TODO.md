@@ -1,6 +1,6 @@
 ## revannp - TODO!
 
-mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/implementado E testado, adicionar algo aqui quando o usuário pedir alguma correção/feature.
+mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/implementado E testado, adicionar algo aqui quando o usuário pedir alguma correção/feature.
 
 ### a corrigir: 
 
@@ -10,7 +10,6 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrijido/impl
 
 ### a implementar no futuro: 
 
-- Lembrar últimos 5 amps e últimos 5 cabs escolhidos
 - Implementar sugestões do header do amXData
 - Criar presets de fábrica
 - Transpose
