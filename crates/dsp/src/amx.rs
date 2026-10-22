@@ -431,14 +431,19 @@ fn lut_build(d: &mut [f32], f: &[f32], base: usize, extra: bool) {
         d[l + 16] = getf(f, base + i);
         d[0x120 + 17 * i] = getf(f, base + 0x10 + i);
         d[0x320 + i] = getf(f, base + 0x20 + i);
-        d[0x330 + i] = getf(f, base + 0x330 + i);
         if extra {
+            // Grupos extras do AM4/AM5, na ordem exata do original:
+            // 0x330 -> 0x392, 0x340 -> 0x3A2, ..., 0x380 -> 0x3E2,
+            // e o grupo 0x390 vai para o FRET (0x330).
+            d[0x392 + i] = getf(f, base + 0x330 + i);
             d[0x3A2 + i] = getf(f, base + 0x340 + i);
             d[0x3B2 + i] = getf(f, base + 0x350 + i);
             d[0x3C2 + i] = getf(f, base + 0x360 + i);
             d[0x3D2 + i] = getf(f, base + 0x370 + i);
-            d[0x392 + i] = getf(f, base + 0x390 + i);
             d[0x3E2 + i] = getf(f, base + 0x380 + i);
+            d[0x330 + i] = getf(f, base + 0x390 + i);
+        } else {
+            d[0x330 + i] = getf(f, base + 0x330 + i);
         }
     }
 }
@@ -614,8 +619,10 @@ impl Model {
                 apply_lmt(&mut m, raw, 6204);
             }
             Gen::Am4 => {
-                // LUT 497, FIRB 1440
-                lut_build(&mut m.lut, payload, 497, true);
+                // 512-tap FIR + GRU de 928 params + 512-tap FIR.
+                // GRU começa no float 512 do payload (0x83c no arquivo =
+                // 60 + 4×512); 497 = 512 - 15 contava o header duas vezes.
+                lut_build(&mut m.lut, payload, 512, true);
                 let mut pre = vec![0.0f32; 512];
                 for k in 0..8 {
                     for i in 0..64 {
@@ -725,9 +732,11 @@ impl Model {
                 // warmup: saída atenuada p/ assentar estados (×1e-16)
                 let ww = w + C_2.powf((1.0 - self.count as f32 * C_K) * C_ENV);
                 self.count -= 1;
-                let y = lut_core(&mut self.lut, ww, self.lutflag) * C_OUTG;
-                self.dc = y;
-                y
+                let core = lut_core(&mut self.lut, ww, self.lutflag);
+                // O original guarda o valor CRU do último sample de warmup
+                // como DC; só a saída do warmup é multiplicada por C_OUTG.
+                self.dc = core;
+                core * C_OUTG
             } else {
                 // regime: núcleo cru menos DC congelado (SEM o ganho)
                 lut_core(&mut self.lut, w, self.lutflag) - self.dc
@@ -954,4 +963,27 @@ fn dot16v(a: &[f32], b: &[f32]) -> f32 {
         s += a[i] * b[i];
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn am4_comeca_no_float_512() {
+        let mut f = vec![0.0f32; AM4_PAYLOAD];
+        for (i, v) in f.iter_mut().enumerate() {
+            *v = i as f32;
+        }
+        // Passa pelo ramo AM4 de `from_payload`: se a base voltar para 497,
+        // a primeira matriz lê o fim do FIR pré e estes valores mudam.
+        let m = Model::from_payload(Gen::Am4, &f, Header::default(), &[]);
+        assert_eq!(m.lut[0], 560.0);
+        // O grupo 0x390 do AM4 vai para o FRET (0x330), e o 0x330 antigo
+        // alimenta as biases extras da primeira camada (0x392).
+        assert_eq!(m.lut[0x330], 1424.0);
+        assert_eq!(m.lut[0x392], 1328.0);
+        assert_eq!(m.lut[0x3A2], 1344.0);
+        assert_eq!(m.lut[0x3E2], 1408.0);
+    }
 }
