@@ -1,7 +1,9 @@
 //! Motor amX (ANN) portado 1:1 de `anndsp.c` (RE de AnnLab.exe).
 //! Gerações AM2/AM3/AM4/AM5, arquivos legacy + crus + LMT estrutural.
 //! O header de 60 B do `.amXData` é lido e validado (ver `Header`).
-//! Nativo a 44100 Hz. Sem dependências.
+//! Nativo a 44100 Hz. Sem dependências externas.
+use crate::fx::SemiEq;
+use crate::ENGINE_SR;
 use std::fmt;
 
 const C_LN2: f32 = f32::from_bits(0x3f317218);
@@ -38,6 +40,8 @@ pub enum Gen {
 /// reservado (2) e três bandas de EQ `(freq, gain_min, gain_max)` (36).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Header {
+    /// `false` para o header sintético de um payload cru (sem `.amXData`).
+    pub present: bool,
     pub name: [u8; 14],
     pub mix: u8,
     pub level: u8,
@@ -54,6 +58,8 @@ pub enum HeaderWarning {
     RepairedMagic,
     /// Nome vazio (a UI normalmente usa o nome do arquivo).
     EmptyName,
+    /// Nome sem NUL/ASCII imprimível; foi sanitizado para vazio.
+    InvalidName,
     /// Bytes não-zero depois do terminador do nome.
     NameTrailingBytes,
     /// A faixa de ganho da banda (1-based) não inclui 0 dB.
@@ -67,6 +73,7 @@ pub enum HeaderWarning {
 impl Default for Header {
     fn default() -> Self {
         Self {
+            present: false,
             name: [0; 14],
             mix: 100,
             level: 100,
@@ -93,19 +100,59 @@ impl Header {
         self.warnings.contains(&HeaderWarning::RepairedMagic)
     }
 
+    /// Correção de EQ derivada do header.
+    ///
+    /// Se todas as bandas são simétricas (`min == -max`), o EQ já está
+    /// equilibrado e não há correção (`None`). Caso contrário, devolve
+    /// `[freq_low, gain_low, freq_mid, gain_mid, freq_high, gain_high]`,
+    /// aplicando o centro de cada faixa como timbre de referência.
+    pub fn eq_correction(&self) -> Option<[f32; 6]> {
+        if !self.present {
+            return None;
+        }
+        let mut any_asymmetric = false;
+        let mut out = [0.0f32; 6];
+        for band in 0..3 {
+            let freq = self.bands[3 * band];
+            let min = self.bands[3 * band + 1];
+            let max = self.bands[3 * band + 2];
+            if (min + max).abs() > 0.01 {
+                any_asymmetric = true;
+            }
+            out[2 * band] = freq;
+            out[2 * band + 1] = 0.5 * (min + max);
+        }
+        any_asymmetric.then_some(out)
+    }
+
+    /// Offset de ganho derivado do centro de `gain_min..gain_max`,
+    /// mapeado de 0..100 para -24..+24 dB (50 = 0 dB).
+    pub fn gain_correction_db(&self) -> f32 {
+        if !self.present {
+            return 0.0;
+        }
+        let mid = 0.5 * (self.gain_min as f32 + self.gain_max as f32);
+        (mid - 50.0) * (48.0 / 100.0)
+    }
+
     fn parse(bytes: &[u8], repaired: bool) -> Result<Self, LoadError> {
         let mut name = [0u8; 14];
         name.copy_from_slice(&bytes[4..18]);
-        let nul = name
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or(LoadError::BadName)?;
-        if name[..nul]
-            .iter()
-            .any(|&b| !(0x20..=0x7e).contains(&b))
-        {
-            return Err(LoadError::BadName);
-        }
+        let mut warnings = Vec::new();
+        let nul = name.iter().position(|&b| b == 0);
+        let valid_name = nul.is_some_and(|nul| {
+            name[..nul]
+                .iter()
+                .all(|&b| (0x20..=0x7e).contains(&b))
+        });
+        let nul = if valid_name {
+            nul.unwrap_or(0)
+        } else {
+            // Nome é só metadado: sanitiza em vez de recusar a captura.
+            name = [0; 14];
+            warnings.push(HeaderWarning::InvalidName);
+            0
+        };
 
         let mix = bytes[18];
         let level = bytes[19];
@@ -147,14 +194,13 @@ impl Header {
             }
         }
 
-        let mut warnings = Vec::new();
         if repaired {
             warnings.push(HeaderWarning::RepairedMagic);
         }
-        if nul == 0 {
+        if valid_name && nul == 0 {
             warnings.push(HeaderWarning::EmptyName);
         }
-        if name[nul + 1..].iter().any(|&b| b != 0) {
+        if valid_name && name[nul + 1..].iter().any(|&b| b != 0) {
             warnings.push(HeaderWarning::NameTrailingBytes);
         }
         for band in 0..3 {
@@ -167,6 +213,7 @@ impl Header {
         }
 
         Ok(Self {
+            present: true,
             name,
             mix,
             level,
@@ -183,6 +230,7 @@ impl fmt::Display for HeaderWarning {
         match self {
             Self::RepairedMagic => write!(f, "mágica corrigida (header danificado)"),
             Self::EmptyName => write!(f, "nome vazio"),
+            Self::InvalidName => write!(f, "nome inválido; sanitizado para vazio"),
             Self::NameTrailingBytes => write!(f, "bytes após o terminador do nome"),
             Self::EqRangeDoesNotBracketZero(band) => {
                 write!(f, "faixa de ganho da banda {band} não inclui 0 dB")
@@ -201,7 +249,6 @@ pub enum LoadError {
         gen: Gen,
         len: usize,
     },
-    BadName,
     BadReserved([u8; 2]),
     BadMix(u8),
     BadGainRange {
@@ -235,7 +282,6 @@ impl fmt::Display for LoadError {
             LoadError::BadSize { gen, len } => {
                 write!(f, "tamanho inválido para {gen:?}: {len} bytes")
             }
-            LoadError::BadName => write!(f, "nome inválido (NUL/ASCII)"),
             LoadError::BadReserved(r) => {
                 write!(f, "reservado diferente de 00 00 ({:02x} {:02x})", r[0], r[1])
             }
@@ -500,6 +546,10 @@ fn read_f32(b: &[u8], o: usize) -> f32 {
 pub struct Model {
     gen: Gen,
     header: Header,
+    /// EQ corretivo derivado do header (só quando há faixa assimétrica).
+    header_eq: Option<SemiEq>,
+    /// Offset de ganho derivado de `gain_min..gain_max`.
+    header_gain_db: f32,
     lut: Vec<f32>,
     lutflag: bool,
     pre_h: Vec<f32>,
@@ -522,6 +572,8 @@ impl Model {
         let mut m = Model {
             gen,
             header,
+            header_eq: None,
+            header_gain_db: 0.0,
             lut: vec![0.0; LUT_LEN],
             lutflag: gen == Gen::Am4 || gen == Gen::Am5,
             pre_h: Vec::new(),
@@ -604,6 +656,20 @@ impl Model {
                 apply_lmt(&mut m, raw, 4096);
             }
         }
+        // Sugestões do header: aplica o centro da faixa só quando ela é
+        // assimétrica. Faixas simétricas deixam o áudio intacto.
+        m.header_gain_db = m.header.gain_correction_db();
+        if let Some(c) = m.header.eq_correction() {
+            let mut eq = SemiEq::default();
+            eq.low_freq = c[0];
+            eq.low_gain = c[1];
+            eq.mid_freq = c[2];
+            eq.mid_gain = c[3];
+            eq.high_freq = c[4];
+            eq.high_gain = c[5];
+            eq.update(ENGINE_SR);
+            m.header_eq = Some(eq);
+        }
         m
     }
 
@@ -648,6 +714,7 @@ impl Model {
 
     /// 1 amostra @44100 Hz.
     pub fn process(&mut self, x: f32) -> f32 {
+        let x = x * 10.0f32.powf(self.header_gain_db / 20.0);
         let v = fir_run(&self.pre_h, &mut self.pre_s, &mut self.pre_p, x);
         let w = match self.gen {
             Gen::Am2 | Gen::Am3 => x_asinh(v),
@@ -670,7 +737,12 @@ impl Model {
         };
         let y = if self.do_tanh { y.tanh() } else { y };
         let y = bq_run(&self.bq_c, &mut self.bq_s, y);
-        fir_run(&self.post_h, &mut self.post_s, &mut self.post_p, y)
+        let y = fir_run(&self.post_h, &mut self.post_s, &mut self.post_p, y);
+        if let Some(eq) = self.header_eq.as_mut() {
+            eq.process(y)
+        } else {
+            y
+        }
     }
 
     pub fn reset(&mut self) {
@@ -693,6 +765,9 @@ impl Model {
         self.bq_s = [0.0; 2];
         self.count = 0x44e;
         self.dc = 0.0;
+        if let Some(eq) = self.header_eq.as_mut() {
+            eq.reset();
+        }
     }
 
     pub fn generation(&self) -> Gen {
@@ -737,6 +812,16 @@ impl Model {
 
     pub fn magic_repaired(&self) -> bool {
         self.header.magic_repaired()
+    }
+
+    /// EQ corretivo do header está ativo (alguma faixa assimétrica).
+    pub fn header_eq_active(&self) -> bool {
+        self.header_eq.is_some()
+    }
+
+    /// Offset de ganho aplicado antes do modelo (dB).
+    pub fn header_gain_db(&self) -> f32 {
+        self.header_gain_db
     }
 
     pub fn is_lmt(&self) -> bool {

@@ -147,6 +147,9 @@ mod tests {
         let m = Model::load_raw(&b[60..], Gen::Am2).unwrap();
         assert_eq!(m.generation(), Gen::Am2);
         assert_eq!(m.header(), &Header::default());
+        assert!(!m.header().present);
+        assert!(!m.header_eq_active());
+        assert_eq!(m.header_gain_db(), 0.0);
         assert_eq!(m.name_str(), "");
     }
 
@@ -210,14 +213,87 @@ mod tests {
     }
 
     #[test]
-    fn rejeita_nome_invalido() {
+    fn sanitiza_nome_invalido() {
         let mut b = blob_am2();
         b[4..18].fill(b'A');
-        assert!(matches!(Model::load_amxdata(&b), Err(LoadError::BadName)));
+        let m = Model::load_amxdata(&b).unwrap();
+        assert_eq!(m.name_str(), "");
+        assert!(m.warnings().contains(&HeaderWarning::InvalidName));
 
         let mut b = blob_am2();
         b[4] = 0x01;
-        assert!(matches!(Model::load_amxdata(&b), Err(LoadError::BadName)));
+        let m = Model::load_amxdata(&b).unwrap();
+        assert_eq!(m.name_str(), "");
+        assert!(m.warnings().contains(&HeaderWarning::InvalidName));
+    }
+
+    #[test]
+    fn eq_simetrico_nao_altera_o_audio() {
+        let mut b = blob_am2();
+        b[20] = 50;
+        b[21] = 50;
+        let m = Model::load_amxdata(&b).unwrap();
+        assert!(!m.header_eq_active());
+        assert_eq!(m.header_gain_db(), 0.0);
+        assert_eq!(m.header().eq_correction(), None);
+
+        let mut raw = Model::load_raw(&blob_am2()[60..], Gen::Am2).unwrap();
+        let mut com_header = m;
+        for i in 0..2000 {
+            let x = (i as f32 * 0.01).sin() * 0.2;
+            assert_eq!(raw.process(x), com_header.process(x));
+        }
+    }
+
+    #[test]
+    fn eq_assimetrico_usa_o_centro_da_faixa() {
+        let mut b = blob_am2();
+        b[20] = 50;
+        b[21] = 50;
+        for (i, v) in [
+            100.0f32, -24.0, 6.0, 2000.0, -6.0, 6.0, 4000.0, -24.0, 6.0,
+        ]
+        .iter()
+        .enumerate()
+        {
+            put_f32(&mut b, 24 + 4 * i, *v);
+        }
+        let mut m = Model::load_amxdata(&b).unwrap();
+        assert!(m.header_eq_active());
+        assert_eq!(
+            m.header().eq_correction(),
+            Some([100.0, -9.0, 2000.0, 0.0, 4000.0, -9.0])
+        );
+
+        let mut simetrico = blob_am2();
+        simetrico[20] = 50;
+        simetrico[21] = 50;
+        let mut simetrico = Model::load_amxdata(&simetrico).unwrap();
+        let mut diferenca = 0.0f32;
+        for i in 0..2000 {
+            let x = (i as f32 * 0.01).sin() * 0.2;
+            diferenca += (m.process(x) - simetrico.process(x)).abs();
+        }
+        assert!(diferenca > 0.01, "EQ assimétrico não alterou o áudio");
+    }
+
+    #[test]
+    fn ganho_do_header_usa_o_centro_da_faixa() {
+        let mut b = blob_am2();
+        b[20] = 60; // gain_max
+        b[21] = 30; // gain_min
+        let m = Model::load_amxdata(&b).unwrap();
+        assert!((m.header_gain_db() + 2.4).abs() < 1e-5);
+
+        b[20] = 80;
+        b[21] = 30;
+        let m = Model::load_amxdata(&b).unwrap();
+        assert!((m.header_gain_db() - 2.4).abs() < 1e-5);
+
+        b[20] = 60;
+        b[21] = 40;
+        let m = Model::load_amxdata(&b).unwrap();
+        assert_eq!(m.header_gain_db(), 0.0);
     }
 
     #[test]
