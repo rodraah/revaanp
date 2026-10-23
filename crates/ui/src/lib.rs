@@ -227,7 +227,8 @@ impl Rig {
         }
     }
 
-    /// Carrega captura (amXData, legacy ou cru). Atualiza label + lista da pasta.
+    /// Carrega captura (amXData, legacy ou cru). Atualiza label + lista da
+    /// pasta, sem mexer no bypass (`amp_on`); recall usa este caminho.
     pub fn load_amp(&mut self, path: &str) -> bool {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -249,7 +250,6 @@ impl Rig {
                 if let Some(a) = self.dsp.lanes[1].amp.as_mut() {
                     a.reset();
                 }
-                self.dsp.lanes[0].amp_on = true;
                 self.current.amp_path = path.to_string();
                 self.amp_label = format!("{:?} {}", gen, short_name(path));
                 self.refresh_amp_dir(path);
@@ -262,6 +262,16 @@ impl Rig {
                 false
             }
         }
+    }
+
+    /// Carrega o amp e liga o bypass (ação explícita da UI, não recall).
+    pub fn load_amp_and_enable(&mut self, path: &str) -> bool {
+        if !self.load_amp(path) {
+            return false;
+        }
+        self.current.amp_on = true;
+        self.sync_dsp();
+        true
     }
 
     /// Carrega IR WAV (máx 16384 taps).
@@ -326,7 +336,7 @@ impl Rig {
         self.amp_dir_pos = (self.amp_dir_pos as i32 + dir).rem_euclid(n) as usize;
         let p = self.amp_dir_files[self.amp_dir_pos].clone();
         self.push_undo();
-        self.load_amp(&p);
+        self.load_amp_and_enable(&p);
     }
 
     pub fn browse_ir(&mut self, dir: i32) {
@@ -373,7 +383,7 @@ impl Rig {
         self.push_undo();
         match job.kind {
             PickKind::Amp => {
-                self.load_amp(&p);
+                self.load_amp_and_enable(&p);
             }
             PickKind::Ir => {
                 self.load_ir(&p);
@@ -442,6 +452,7 @@ impl Rig {
         self.dsp.cab.room_send = p.room_send;
         self.dsp.cab.room_size = cv_room(p.room_size);
         for l in self.dsp.lanes.iter_mut() {
+            l.amp_on = p.amp_on;
             l.comp.on = p.comp.on;
             l.comp.amount = p.comp.amount;
             l.comp.level_db = p.comp.level_db;
@@ -715,6 +726,30 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Recall de preset não pode religar o amp só porque ele tem um arquivo:
+    /// o `amp_on` salvo no preset manda.
+    #[test]
+    fn recall_de_preset_respeita_bypass_do_amp() {
+        let dir = temp_dir("amp_on");
+        std::fs::create_dir_all(&dir).unwrap();
+        let amp = dir.join("teste.am3");
+        std::fs::write(&amp, vec![0u8; 6144]).unwrap();
+
+        let mut r = rig_for_test();
+        let amp_s = amp.to_string_lossy().to_string();
+        assert!(r.load_amp_and_enable(&amp_s), "status={}", r.status);
+        assert!(r.current.amp_on);
+
+        let mut p = r.current.clone();
+        p.amp_on = false;
+        r.apply(&p, false);
+        assert!(!r.current.amp_on, "preset manda no bypass do amp");
+        assert!(!r.dsp.lanes[0].amp_on);
+        assert!(!r.dsp.lanes[1].amp_on);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn sib_files(path: &str, exts: &[&str]) -> Vec<String> {
@@ -874,7 +909,7 @@ fn recent_menu(ui: &mut Ui, r: &mut Rig, kind: PickKind) {
                 r.push_undo();
                 match kind {
                     PickKind::Amp => {
-                        r.load_amp(path);
+                        r.load_amp_and_enable(path);
                     }
                     PickKind::Ir => {
                         r.load_ir(path);
@@ -908,7 +943,7 @@ fn screen_amp(ui: &mut Ui, r: &mut Rig) {
         }
     });
     let p = &mut r.current;
-    ui.checkbox(&mut r.dsp.lanes[0].amp_on, "Amp ativo");
+    ui.checkbox(&mut p.amp_on, "Amp ativo");
     db_slider(ui, "Ganho", &mut p.amp_gain_db, -24.0, 24.0);
     ui.separator();
     ui.label("EQ semi-paramétrica");

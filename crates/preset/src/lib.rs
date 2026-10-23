@@ -162,6 +162,10 @@ impl Default for ReverbParams {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Preset completo da cadeia.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +174,9 @@ pub struct Preset {
     pub name: String,
     pub favorite: bool,
     pub amp_path: String,
+    /// Bypass do amp. Presets antigos (sem o campo) vêm com o amp ligado.
+    #[serde(default = "default_true")]
+    pub amp_on: bool,
     #[serde(default)]
     pub amp_gain_db: f32,
     #[serde(default)]
@@ -202,6 +209,7 @@ impl Default for Preset {
             name: String::new(),
             favorite: false,
             amp_path: String::new(),
+            amp_on: true,
             amp_gain_db: 0.0,
             amp_level_db: 0.0,
             comp: CompParams::default(),
@@ -233,6 +241,7 @@ impl Preset {
                 name: "Clean Direct".to_string(),
                 favorite: false,
                 amp_path: String::new(),
+                amp_on: true,
                 amp_gain_db: 0.0,
                 amp_level_db: 0.0,
                 comp: CompParams::default(),
@@ -268,6 +277,7 @@ impl Preset {
                 name: "Crunch".to_string(),
                 favorite: false,
                 amp_path: String::new(),
+                amp_on: true,
                 amp_gain_db: 0.0,
                 amp_level_db: 0.0,
                 comp: CompParams::default(),
@@ -311,6 +321,7 @@ impl Preset {
                 name: "Lead".to_string(),
                 favorite: false,
                 amp_path: String::new(),
+                amp_on: true,
                 amp_gain_db: 0.0,
                 amp_level_db: 0.0,
                 comp: CompParams::default(),
@@ -626,6 +637,7 @@ mod tests {
             name: "Full/Test: preset *?".to_string(),
             favorite: true,
             amp_path: "/tmp/amp.amXData".to_string(),
+            amp_on: false,
             amp_gain_db: 4.0,
             amp_level_db: -1.5,
             comp: CompParams {
@@ -731,6 +743,7 @@ mod tests {
         assert_eq!(p.comp, CompParams::default());
         assert_eq!(p.drive, DriveParams::default());
         assert!(!p.comp.on && !p.drive.on, "pedais devem vir desligados");
+        assert!(p.amp_on, "preset antigo sem o campo mantém o amp ligado");
     }
 
     #[test]

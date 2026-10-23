@@ -4,7 +4,9 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/impl
 
 ### a corrigir: 
 
-- AM5: alinhar base do LUT (1009 -> 1024) e offset do LMT (4096 -> 11964) com o AnnLab.exe; falta amostra AM5 para validar.
+- Implementar sugestões do header do amXData
+	- EQ/ganho implementados, falta deixar equivalente ao original
+	- faltam `level` e `mix`
 
 ### adiado
 
@@ -12,7 +14,6 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/impl
 
 ### a implementar no futuro: 
 
-- Implementar sugestões do header do amXData (EQ/ganho prontos; faltam `level` e `mix`)
 - Criar presets de fábrica
 - Transpose
 - Standalone: lembrar o RIG entre sessões (amp, IR e preset atual), como já será feito com a config de áudio.

@@ -79,17 +79,25 @@ fn check_state(bundle: &str) {
     let alvos: Vec<(u32, String, f64)> = params
         .iter()
         .filter(|p| {
-            p.name == "Input" || p.name == "Output" || p.name == "Amp gain" || p.name == "Stereo"
+            p.name == "Input"
+                || p.name == "Output"
+                || p.name == "Amp"
+                || p.name == "Amp gain"
+                || p.name == "Stereo"
         })
         .map(|p| {
             (
                 p.id,
                 p.name.clone(),
-                if p.name == "Stereo" { 0.0 } else { 0.85 },
+                if p.name == "Stereo" || p.name == "Amp" {
+                    0.0
+                } else {
+                    0.85
+                },
             )
         })
         .collect();
-    assert!(alvos.len() >= 3, "params do smoke test não encontrados");
+    assert!(alvos.len() >= 4, "params do smoke test não encontrados");
     for (id, _, v) in &alvos {
         a.set_parameter(*id, *v).expect("set_parameter");
     }

@@ -217,6 +217,8 @@ pub struct RevaanpParams {
     #[id = "room_size"]
     pub room_size: EnumParam<RoomSizeParam>,
 
+    #[id = "amp_on"]
+    pub amp_on: BoolParam,
     #[id = "amp_gain_db"]
     pub amp_gain_db: FloatParam,
     #[id = "amp_level_db"]
@@ -326,6 +328,7 @@ impl Default for RevaanpParams {
             cab_highcut: hz("Cab high-cut", 20000.0, 2000.0, 20000.0),
             room_send: ratio("Room send", 0.12, 1.0),
             room_size: EnumParam::new("Room size", RoomSizeParam::Small),
+            amp_on: BoolParam::new("Amp", true),
             amp_gain_db: db("Amp gain", 0.0, -24.0, 24.0),
             amp_level_db: db("Amp level", 0.0, -24.0, 12.0),
             comp_on: BoolParam::new("Comp", false),
@@ -549,6 +552,7 @@ struct BlockVals {
     cab_highcut: f32,
     room_send: f32,
     room_size: DspRoomSize,
+    amp_on: bool,
     amp_gain_db: f32,
     amp_level_db: f32,
     comp_on: bool,
@@ -658,7 +662,6 @@ fn model_from_bytes(bytes: &[u8], ext: &str) -> Option<Model> {
 fn set_amp(dsp: &mut Chain, model: Option<Model>) {
     for lane in dsp.lanes.iter_mut() {
         lane.amp = model.clone();
-        lane.amp_on = true;
     }
 }
 
@@ -688,6 +691,7 @@ fn sample_params(p: &RevaanpParams, block_len: u32) -> BlockVals {
         cab_highcut: p.cab_highcut.value(),
         room_send: p.room_send.smoothed.next_step(n),
         room_size: p.room_size.value().to_dsp(),
+        amp_on: p.amp_on.value(),
         amp_gain_db: p.amp_gain_db.smoothed.next_step(n),
         amp_level_db: p.amp_level_db.smoothed.next_step(n),
         comp_on: p.comp_on.value(),
@@ -739,6 +743,7 @@ fn apply_params_to_dsp(dsp: &mut Chain, s: &BlockVals) {
     dsp.cab.room_send = s.room_send;
     dsp.cab.room_size = s.room_size;
     for lane in dsp.lanes.iter_mut() {
+        lane.amp_on = s.amp_on;
         lane.amp_gain_db = s.amp_gain_db;
         lane.amp_level_db = s.amp_level_db;
         lane.comp.on = s.comp_on;
@@ -1099,13 +1104,7 @@ impl Plugin for Revaanp {
             Err(_) => return ProcessStatus::Error("dsp lock poisoned"),
         };
         apply_params_to_dsp(&mut dsp, &vals);
-        // Espelha bypass do amp + tempo do host (sync usa BPM; livre usa tap).
-        if let Ok(rig) = self.rig.try_lock() {
-            let on = rig.dsp.lanes[0].amp_on;
-            for lane in dsp.lanes.iter_mut() {
-                lane.amp_on = on;
-            }
-        }
+        // Tempo do host (sync usa BPM; livre usa tap).
         if vals.delay_sync {
             if let Some(t) = context.transport().tempo {
                 dsp.amb.delay.set_bpm(t as f32);
@@ -1337,6 +1336,7 @@ fn push_to_params(p: &RevaanpParams, setter: &ParamSetter, cur: &Preset) {
     f!(&p.output_db, cur.output_db);
     f!(&p.gate_thr, cur.gate_thr);
     b!(&p.stereo, cur.stereo);
+    b!(&p.amp_on, cur.amp_on);
     b!(&p.cab_on, cur.cab_on);
     f!(&p.cab_level_db, cur.cab_level_db);
     f!(&p.cab_lowcut, cur.cab_lowcut);
@@ -1395,6 +1395,7 @@ fn pull_to_current(p: &RevaanpParams, cur: &mut Preset) {
     cur.output_db = p.output_db.value();
     cur.gate_thr = p.gate_thr.value();
     cur.stereo = p.stereo.value();
+    cur.amp_on = p.amp_on.value();
     cur.cab_on = p.cab_on.value();
     cur.cab_level_db = p.cab_level_db.value();
     cur.cab_lowcut = p.cab_lowcut.value();
@@ -1750,6 +1751,51 @@ mod tests {
         assert_eq!(cur.comp, revaanp_preset::CompParams::default());
         assert_eq!(cur.drive, revaanp_preset::DriveParams::default());
         assert!(!cur.comp.on && !cur.drive.on, "params default: desligados");
+    }
+
+    /// O checkbox "Amp ativo" é um knob: precisa ir para os params e para o
+    /// DSP. Antes ele vivia só no `Rig.dsp`, então o projeto reabria com o amp
+    /// ligado mesmo depois de desligá-lo.
+    #[test]
+    fn bypass_do_amp_da_ui_publica_nos_params_e_no_dsp() {
+        let (params, sync, mut rig) = daw_de_projeto();
+        assert!(!sync.knobs_from_ui(&rig));
+        rig.current.amp_on = false;
+        assert!(sync.knobs_from_ui(&rig), "checkbox do amp é edição de knob");
+
+        let mut vals = sample_params(&params, 64);
+        vals.amp_on = false;
+        let mut dsp = Chain::new();
+        apply_params_to_dsp(&mut dsp, &vals);
+        for lane in dsp.lanes.iter() {
+            assert!(!lane.amp_on, "param do host precisa desligar o amp");
+        }
+    }
+
+    /// Projeto restaurado com o amp desligado: o param manda no `Rig` e o amp
+    /// carregado do `DawState` não pode religar o bypass.
+    #[test]
+    fn restore_do_projeto_preserva_amp_desligado() {
+        // Como se o host tivesse restaurado o projeto com o param desligado.
+        let params = RevaanpParams {
+            amp_on: BoolParam::new("Amp", false),
+            ..Default::default()
+        };
+        let mut rig = revaanp_ui::Rig::empty_for_tests();
+        let mut sync = EditorSync::new();
+        sync.daw_version = Some(0);
+        rig.current.amp_on = true;
+        {
+            let mut d = params.daw.write().unwrap();
+            d.version = 1;
+        }
+
+        sync.before_ui(&params, &mut rig);
+        assert!(!rig.current.amp_on, "restore do host restaura o bypass");
+        assert!(!sync.knobs_from_ui(&rig), "restore não publica knob velho");
+
+        let vals = sample_params(&params, 64);
+        assert!(!vals.amp_on);
     }
 
     /// Edição da UI (carregar amp) precisa versionar e persistir no projeto.
