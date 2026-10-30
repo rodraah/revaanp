@@ -13,6 +13,14 @@ pub use fx::{
 /// Taxa nativa do motor amX.
 pub const ENGINE_SR: f32 = 44100.0;
 
+/// Teto de taps de uma IR no motor: 4096 @ 44,1 kHz ≈ 92,9 ms.
+///
+/// O convolver é FIR direto (custo linear em taps × amostra × via), então o
+/// teto é o que limita a CPU. IRs de gabinete decaem bem antes disso — o que
+/// fica acima é cauda abaixo de ~-90 dB. `Ir::set` aplica o limite; os
+/// chamadores também truncam para guardar só o que o motor usa.
+pub const MAX_IR_TAPS: usize = 4096;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,5 +1035,22 @@ mod tests {
         // Vazio = bypass.
         ir.set(&[]);
         assert_eq!(ir.process(0.3), 0.3);
+    }
+
+    /// O convolver nunca passa de [`MAX_IR_TAPS`]: o resto da IR é descartado
+    /// (é o que mantém a CPU limitada). A resposta usada tem que ser o começo
+    /// da IR, sem realinhamento.
+    #[test]
+    fn ir_trunca_acima_do_teto() {
+        let taps: Vec<f32> = (0..MAX_IR_TAPS + 1000).map(|i| i as f32).collect();
+        let mut ir = Ir::default();
+        ir.set(&taps);
+        assert_eq!(ir.len(), MAX_IR_TAPS);
+        for i in 0..=MAX_IR_TAPS {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let y = ir.process(x);
+            let esperado = if i < MAX_IR_TAPS { i as f32 } else { 0.0 };
+            assert!((y - esperado).abs() < 1e-3, "tap {i}: {y} != {esperado}");
+        }
     }
 }

@@ -459,7 +459,7 @@ pub enum Cmd {
     Params(Params),
     /// Modelos amX por via (já clonados fora da thread de áudio).
     Amp(Box<[Option<Model>; 2]>),
-    /// Taps de IR @44100 compartilhados pelas vias (máx. 16384).
+    /// Taps de IR @44100 compartilhados pelas vias (máx. `MAX_IR_TAPS`).
     Ir(Vec<f32>),
     /// Dois toques de tap-tempo (quadros do relógio do motor).
     Tap { prev: u64, now: u64 },

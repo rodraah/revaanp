@@ -181,7 +181,7 @@ impl Default for SemiEq {
             low_gain: 0.0,
             mid_freq: 800.0,
             mid_gain: 0.0,
-            mid_q: 0.9,
+            mid_q: 0.7,
             high_freq: 4500.0,
             high_gain: 0.0,
             ls: Biquad::default(),
@@ -246,6 +246,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// fica contígua (`buf[w + 1 ..= w + n]`) e o produto interno roda num laço
 /// vetorizável, sem índice circular. A cada `n` amostras a metade superior é
 /// copiada p/ a inferior (custo amortizado de 1 cópia por amostra).
+///
+/// O custo é linear em `n`: [`set`](Self::set) descarta o que passar de
+/// [`MAX_IR_TAPS`](crate::MAX_IR_TAPS).
 #[derive(Debug, Clone, Default)]
 pub struct Ir {
     /// Taps em ordem reversa (`rh[k] = h[n-1-k]`), alinhados com a janela.
@@ -258,6 +261,7 @@ pub struct Ir {
 
 impl Ir {
     pub fn set(&mut self, taps: &[f32]) {
+        let taps = &taps[..taps.len().min(crate::MAX_IR_TAPS)];
         self.rh = taps.iter().rev().copied().collect();
         self.buf = vec![0.0; 2 * taps.len()];
         self.w = 0;

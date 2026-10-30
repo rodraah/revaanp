@@ -274,12 +274,12 @@ impl Rig {
         true
     }
 
-    /// Carrega IR WAV (máx 16384 taps).
+    /// Carrega IR WAV (máx [`revaanp_dsp::MAX_IR_TAPS`] taps).
     pub fn load_ir(&mut self, path: &str) -> bool {
         match wav_mono_44100(path) {
             Ok(mut taps) => {
-                if taps.len() > 16384 {
-                    taps.truncate(16384);
+                if taps.len() > revaanp_dsp::MAX_IR_TAPS {
+                    taps.truncate(revaanp_dsp::MAX_IR_TAPS);
                 }
                 for l in self.dsp.lanes.iter_mut() {
                     l.ir.set(&taps);
@@ -670,7 +670,12 @@ mod tests {
 
     /// Um WAV PCM16 mono minúsculo, só para exercitar a carga de IR.
     fn tiny_wav(path: &std::path::Path) {
-        let frames = 8u32;
+        frames_wav(path, 8);
+    }
+
+    /// WAV mono 16 bits a 44,1 kHz com `frames` amostras em rampa (0, 1, 2…),
+    /// p/ checar alinhamento/truncamento da IR.
+    fn frames_wav(path: &std::path::Path, frames: u32) {
         let data_len = frames * 2;
         let mut v = Vec::new();
         v.extend_from_slice(b"RIFF");
@@ -685,8 +690,8 @@ mod tests {
         v.extend_from_slice(&16u16.to_le_bytes());
         v.extend_from_slice(b"data");
         v.extend_from_slice(&data_len.to_le_bytes());
-        for i in 0..frames as i16 {
-            v.extend_from_slice(&(i * 1000).to_le_bytes());
+        for i in 0..frames {
+            v.extend_from_slice(&(i as i16).to_le_bytes());
         }
         std::fs::write(path, v).unwrap();
     }
@@ -724,6 +729,29 @@ mod tests {
             r.screen = screen;
             let _ = ctx.run(Default::default(), |ctx| show(ctx, &mut r));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// IR acima do teto é truncada **no fim** (mantém o começo, sem deslocar):
+    /// o motor e o estado guardam no máximo `MAX_IR_TAPS`.
+    #[test]
+    fn ir_acima_do_teto_trunca_no_fim() {
+        let dir = temp_dir("ir_teto");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ir = dir.join("longa.wav");
+        frames_wav(&ir, (revaanp_dsp::MAX_IR_TAPS + 500) as u32);
+
+        let mut r = rig_for_test();
+        assert!(r.load_ir(&ir.to_string_lossy()), "status={}", r.status);
+        let lane = &mut r.dsp.lanes[0];
+        assert_eq!(lane.ir.len(), revaanp_dsp::MAX_IR_TAPS);
+        // O 1º tap da IR é a amostra 0 do WAV (rampa): sem deslocamento.
+        for i in 0..4 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let y = lane.ir.process(x);
+            assert!((y - i as f32 / 32768.0).abs() < 1e-6, "tap {i}: {y}");
+        }
+        assert!(r.status.contains("4096 taps"), "status={}", r.status);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
