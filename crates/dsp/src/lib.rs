@@ -1053,4 +1053,39 @@ mod tests {
             assert!((y - esperado).abs() < 1e-3, "tap {i}: {y} != {esperado}");
         }
     }
+
+    /// A otimização do produto interno (`chunks_exact` + acumuladores
+    /// independentes) muda a ordem da soma. Tem que continuar batendo com a
+    /// referência em f64 em todos os restos de chunk (n % 16) e ao longo de
+    /// vários envolvimentos do buffer.
+    #[test]
+    fn ir_bate_com_referencia_f64_em_varios_tamanhos() {
+        for n in 0..=40 {
+            let taps: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.73).sin() * 0.4).collect();
+            let mut ir = Ir::default();
+            ir.set(&taps);
+            let mut hist = vec![0.0f64; n.max(1)];
+            let mut pos = 0usize;
+            for i in 0..(n * 3 + 40) {
+                let x = ((i as f32) * 0.11).sin() * 0.5;
+                let y = ir.process(x);
+                if n == 0 {
+                    assert_eq!(y, x);
+                    continue;
+                }
+                hist[pos] = x as f64;
+                let mut esperado = 0.0f64;
+                let mut p = pos;
+                for t in &taps {
+                    esperado += *t as f64 * hist[p];
+                    p = if p > 0 { p - 1 } else { n - 1 };
+                }
+                assert!(
+                    (y as f64 - esperado).abs() < 1e-5,
+                    "n={n} i={i}: {y} != {esperado}"
+                );
+                pos = (pos + 1) % n;
+            }
+        }
+    }
 }

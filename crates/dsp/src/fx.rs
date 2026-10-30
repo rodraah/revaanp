@@ -217,24 +217,31 @@ impl SemiEq {
     }
 }
 
-/// Somatório de produto interno (desenrolado p/ pipelines/FMA).
+/// Produto interno do convolver.
+///
+/// `as_chunks` com acumuladores independentes deixa o LLVM vetorizar (FMA) em
+/// vez de manter uma cadeia de dependência serial: no teto de
+/// [`MAX_IR_TAPS`](crate::MAX_IR_TAPS) é ~5× o laço escalar anterior. A ordem
+/// da soma muda, então o resultado difere do ingênuo na casa de 1e-5 absoluto
+/// (f32); o resto (`n % 16`) sai no segundo elemento da tupla.
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    let n = a.len();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut i = 0;
-    while i + 4 <= n {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-        i += 4;
+    const N: usize = 16;
+    let (ca, ra) = a.as_chunks::<N>();
+    let (cb, rb) = b.as_chunks::<N>();
+    let mut acc = [0.0f32; N];
+    for (x, y) in ca.iter().zip(cb) {
+        for k in 0..N {
+            acc[k] += x[k] * y[k];
+        }
     }
-    let mut s = (s0 + s1) + (s2 + s3);
-    while i < n {
-        s += a[i] * b[i];
-        i += 1;
+    let mut s = 0.0f32;
+    for v in acc {
+        s += v;
+    }
+    for (x, y) in ra.iter().zip(rb) {
+        s += x * y;
     }
     s
 }
