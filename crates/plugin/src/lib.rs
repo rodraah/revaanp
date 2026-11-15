@@ -36,7 +36,7 @@
 use egui::Context;
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
-use revaanp_dsp::{Chain, Gen, Model, ENGINE_SR, MAX_IR_TAPS};
+use revaanp_dsp::{Chain, Gen, Model, ENGINE_SR};
 use revaanp_dsp::{Flavour as DspFlavour, RoomMode as DspRoomMode, RoomSize as DspRoomSize};
 use revaanp_preset::{
     DriveFlavour as PresetFlavour, Preset, ReverbMode as PresetReverbMode,
@@ -666,12 +666,9 @@ fn set_amp(dsp: &mut Chain, model: Option<Model>) {
 }
 
 fn set_ir(dsp: &mut Chain, taps: &[f32]) {
-    let mut taps = taps.to_vec();
-    if taps.len() > MAX_IR_TAPS {
-        taps.truncate(MAX_IR_TAPS);
-    }
+    // `Ir::set` aplica o teto de taps e o corte da cauda silenciosa.
     for lane in dsp.lanes.iter_mut() {
-        lane.ir.set(&taps);
+        lane.ir.set(taps);
     }
 }
 
@@ -811,10 +808,7 @@ impl Revaanp {
     /// embutidos. Vazio = bypass.
     fn load_ir_source(path: &str, embedded: &[f32]) -> Vec<f32> {
         if !path.is_empty() {
-            if let Ok(mut taps) = revaanp_ui::wav_mono_44100(path) {
-                if taps.len() > MAX_IR_TAPS {
-                    taps.truncate(MAX_IR_TAPS);
-                }
+            if let Ok(taps) = revaanp_ui::wav_ir_44100(path) {
                 return taps;
             }
         }
@@ -981,7 +975,7 @@ impl Revaanp {
                 set_ir(&mut rig.dsp, &[]);
                 rig.ir_label = "(nenhum)".into();
             } else if rig.load_ir(&ir_path) {
-                if let Ok(taps) = revaanp_ui::wav_mono_44100(&ir_path) {
+                if let Ok(taps) = revaanp_ui::wav_ir_44100(&ir_path) {
                     if let Ok(mut dsp) = self.dsp.lock() {
                         set_ir(&mut dsp, &taps);
                     }
@@ -1282,14 +1276,7 @@ impl EditorSync {
         let ir_taps = if cur.ir_path.is_empty() {
             Vec::new()
         } else {
-            revaanp_ui::wav_mono_44100(&cur.ir_path)
-                .map(|mut t| {
-                    if t.len() > MAX_IR_TAPS {
-                        t.truncate(MAX_IR_TAPS);
-                    }
-                    t
-                })
-                .unwrap_or_default()
+            revaanp_ui::wav_ir_44100(&cur.ir_path).unwrap_or_default()
         };
         if let Ok(mut d) = params.daw.write() {
             d.version = d.version.wrapping_add(1);

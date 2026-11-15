@@ -274,13 +274,11 @@ impl Rig {
         true
     }
 
-    /// Carrega IR WAV (máx [`revaanp_dsp::MAX_IR_TAPS`] taps).
+    /// Carrega IR WAV (máx [`revaanp_dsp::MAX_IR_TAPS`] taps, sem cauda
+    /// silenciosa).
     pub fn load_ir(&mut self, path: &str) -> bool {
-        match wav_mono_44100(path) {
-            Ok(mut taps) => {
-                if taps.len() > revaanp_dsp::MAX_IR_TAPS {
-                    taps.truncate(revaanp_dsp::MAX_IR_TAPS);
-                }
+        match wav_ir_44100(path) {
+            Ok(taps) => {
                 for l in self.dsp.lanes.iter_mut() {
                     l.ir.set(&taps);
                 }
@@ -676,7 +674,13 @@ mod tests {
     /// WAV mono 16 bits a 44,1 kHz com `frames` amostras em rampa (0, 1, 2…),
     /// p/ checar alinhamento/truncamento da IR.
     fn frames_wav(path: &std::path::Path, frames: u32) {
-        let data_len = frames * 2;
+        let vals: Vec<i16> = (0..frames).map(|i| i as i16).collect();
+        values_wav(path, &vals);
+    }
+
+    /// WAV mono 16 bits a 44,1 kHz com os valores dados.
+    fn values_wav(path: &std::path::Path, vals: &[i16]) {
+        let data_len = vals.len() as u32 * 2;
         let mut v = Vec::new();
         v.extend_from_slice(b"RIFF");
         v.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -690,8 +694,8 @@ mod tests {
         v.extend_from_slice(&16u16.to_le_bytes());
         v.extend_from_slice(b"data");
         v.extend_from_slice(&data_len.to_le_bytes());
-        for i in 0..frames {
-            v.extend_from_slice(&(i as i16).to_le_bytes());
+        for s in vals {
+            v.extend_from_slice(&s.to_le_bytes());
         }
         std::fs::write(path, v).unwrap();
     }
@@ -755,6 +759,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Cauda silenciosa não chega nem no motor nem no estado carregado: o
+    /// status e os taps guardados mostram o tamanho útil.
+    #[test]
+    fn ir_cauda_silenciosa_e_cortada() {
+        let dir = temp_dir("ir_cauda");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ir = dir.join("curta.wav");
+        // 100 amostras de conteúdo + 400 de silêncio (IR exportada longa).
+        let mut vals: Vec<i16> = (1..=100).collect();
+        vals.resize(500, 0);
+        values_wav(&ir, &vals);
+
+        let mut r = rig_for_test();
+        assert!(r.load_ir(&ir.to_string_lossy()), "status={}", r.status);
+        assert!(r.status.contains("100 taps"), "status={}", r.status);
+        assert_eq!(r.dsp.lanes[0].ir.len(), 100);
+        // O começo continua no lugar.
+        assert!((r.dsp.lanes[0].ir.process(1.0) - 1.0 / 32768.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Recall de preset não pode religar o amp só porque ele tem um arquivo:
     /// o `amp_on` salvo no preset manda.
     #[test]
@@ -801,6 +826,16 @@ fn sib_files(path: &str, exts: &[&str]) -> Vec<String> {
 }
 
 /// Lê WAV mono PCM16/24/32f → f32 @44100 (reamostra linear se preciso).
+/// Lê uma IR pronta para o motor: WAV mono reamostrado a 44,1 kHz, no teto de
+/// [`revaanp_dsp::MAX_IR_TAPS`] e sem a cauda silenciosa. É o único caminho de
+/// carga de IR — standalone, editores e recall passam por aqui.
+pub fn wav_ir_44100(path: &str) -> Result<Vec<f32>, String> {
+    let mut taps = wav_mono_44100(path)?;
+    taps.truncate(revaanp_dsp::MAX_IR_TAPS);
+    taps.truncate(revaanp_dsp::trim_ir_tail(&taps));
+    Ok(taps)
+}
+
 pub fn wav_mono_44100(path: &str) -> Result<Vec<f32>, String> {
     let d = std::fs::read(path).map_err(|e| e.to_string())?;
     if d.len() < 44 || &d[0..4] != b"RIFF" || &d[8..12] != b"WAVE" {

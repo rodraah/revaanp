@@ -255,7 +255,7 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// copiada p/ a inferior (custo amortizado de 1 cópia por amostra).
 ///
 /// O custo é linear em `n`: [`set`](Self::set) descarta o que passar de
-/// [`MAX_IR_TAPS`](crate::MAX_IR_TAPS).
+/// [`MAX_IR_TAPS`](crate::MAX_IR_TAPS) e a cauda silenciosa.
 #[derive(Debug, Clone, Default)]
 pub struct Ir {
     /// Taps em ordem reversa (`rh[k] = h[n-1-k]`), alinhados com a janela.
@@ -269,6 +269,7 @@ pub struct Ir {
 impl Ir {
     pub fn set(&mut self, taps: &[f32]) {
         let taps = &taps[..taps.len().min(crate::MAX_IR_TAPS)];
+        let taps = &taps[..crate::trim_ir_tail(taps)];
         self.rh = taps.iter().rev().copied().collect();
         self.buf = vec![0.0; 2 * taps.len()];
         self.w = 0;
