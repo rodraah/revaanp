@@ -4,6 +4,7 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/impl
 
 ### a corrigir: 
 
+- IRs diferentes usam nível diferente de CPU - avaliar o que pode ser (se é duração do arquivo, ou alguma outra coisa).
 - Implementar sugestões do header do amXData
 	- EQ/ganho implementados, falta deixar equivalente ao original
 	- faltam `level` e `mix`
@@ -14,6 +15,8 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/impl
 
 ### a implementar no futuro: 
 
+- Deixar toda a interface em inglês por padrão
+	- Inclusive a codebase (comentários, esses arquivos para os agentes e etc.)
 - Criar presets de fábrica
 - Transpose
 - Standalone: lembrar o RIG entre sessões (amp, IR e preset atual), como já será feito com a config de áudio.

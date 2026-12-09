@@ -181,7 +181,7 @@ impl Default for SemiEq {
             low_gain: 0.0,
             mid_freq: 800.0,
             mid_gain: 0.0,
-            mid_q: 0.9,
+            mid_q: 0.7,
             high_freq: 4500.0,
             high_gain: 0.0,
             ls: Biquad::default(),
@@ -217,24 +217,31 @@ impl SemiEq {
     }
 }
 
-/// Somatório de produto interno (desenrolado p/ pipelines/FMA).
+/// Produto interno do convolver.
+///
+/// `as_chunks` com acumuladores independentes deixa o LLVM vetorizar (FMA) em
+/// vez de manter uma cadeia de dependência serial: no teto de
+/// [`MAX_IR_TAPS`](crate::MAX_IR_TAPS) é ~5× o laço escalar anterior. A ordem
+/// da soma muda, então o resultado difere do ingênuo na casa de 1e-5 absoluto
+/// (f32); o resto (`n % 16`) sai no segundo elemento da tupla.
 #[inline]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
-    let n = a.len();
-    let (mut s0, mut s1, mut s2, mut s3) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    let mut i = 0;
-    while i + 4 <= n {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
-        i += 4;
+    const N: usize = 16;
+    let (ca, ra) = a.as_chunks::<N>();
+    let (cb, rb) = b.as_chunks::<N>();
+    let mut acc = [0.0f32; N];
+    for (x, y) in ca.iter().zip(cb) {
+        for k in 0..N {
+            acc[k] += x[k] * y[k];
+        }
     }
-    let mut s = (s0 + s1) + (s2 + s3);
-    while i < n {
-        s += a[i] * b[i];
-        i += 1;
+    let mut s = 0.0f32;
+    for v in acc {
+        s += v;
+    }
+    for (x, y) in ra.iter().zip(rb) {
+        s += x * y;
     }
     s
 }
@@ -246,6 +253,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 /// fica contígua (`buf[w + 1 ..= w + n]`) e o produto interno roda num laço
 /// vetorizável, sem índice circular. A cada `n` amostras a metade superior é
 /// copiada p/ a inferior (custo amortizado de 1 cópia por amostra).
+///
+/// O custo é linear em `n`: [`set`](Self::set) descarta o que passar de
+/// [`MAX_IR_TAPS`](crate::MAX_IR_TAPS).
 #[derive(Debug, Clone, Default)]
 pub struct Ir {
     /// Taps em ordem reversa (`rh[k] = h[n-1-k]`), alinhados com a janela.
@@ -258,6 +268,7 @@ pub struct Ir {
 
 impl Ir {
     pub fn set(&mut self, taps: &[f32]) {
+        let taps = &taps[..taps.len().min(crate::MAX_IR_TAPS)];
         self.rh = taps.iter().rev().copied().collect();
         self.buf = vec![0.0; 2 * taps.len()];
         self.w = 0;

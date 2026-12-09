@@ -36,7 +36,7 @@
 use egui::Context;
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
-use revaanp_dsp::{Chain, Gen, Model, ENGINE_SR};
+use revaanp_dsp::{Chain, Gen, Model, ENGINE_SR, MAX_IR_TAPS};
 use revaanp_dsp::{Flavour as DspFlavour, RoomMode as DspRoomMode, RoomSize as DspRoomSize};
 use revaanp_preset::{
     DriveFlavour as PresetFlavour, Preset, ReverbMode as PresetReverbMode,
@@ -144,7 +144,7 @@ pub struct DawState {
     pub amp_bytes: Option<Vec<u8>>,
     pub ir_path: String,
     pub ir_label: String,
-    /// Taps @44100 (máx 16384 ≈ 64 KB) p/ recall sem o arquivo.
+    /// Taps @44100 (máx `MAX_IR_TAPS` ≈ 16 KB) p/ recall sem o arquivo.
     pub ir_taps: Vec<f32>,
 }
 
@@ -667,8 +667,8 @@ fn set_amp(dsp: &mut Chain, model: Option<Model>) {
 
 fn set_ir(dsp: &mut Chain, taps: &[f32]) {
     let mut taps = taps.to_vec();
-    if taps.len() > 16384 {
-        taps.truncate(16384);
+    if taps.len() > MAX_IR_TAPS {
+        taps.truncate(MAX_IR_TAPS);
     }
     for lane in dsp.lanes.iter_mut() {
         lane.ir.set(&taps);
@@ -812,8 +812,8 @@ impl Revaanp {
     fn load_ir_source(path: &str, embedded: &[f32]) -> Vec<f32> {
         if !path.is_empty() {
             if let Ok(mut taps) = revaanp_ui::wav_mono_44100(path) {
-                if taps.len() > 16384 {
-                    taps.truncate(16384);
+                if taps.len() > MAX_IR_TAPS {
+                    taps.truncate(MAX_IR_TAPS);
                 }
                 return taps;
             }
@@ -1284,8 +1284,8 @@ impl EditorSync {
         } else {
             revaanp_ui::wav_mono_44100(&cur.ir_path)
                 .map(|mut t| {
-                    if t.len() > 16384 {
-                        t.truncate(16384);
+                    if t.len() > MAX_IR_TAPS {
+                        t.truncate(MAX_IR_TAPS);
                     }
                     t
                 })

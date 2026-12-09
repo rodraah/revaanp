@@ -17,7 +17,7 @@ use crate::audio::{
 use crate::config::{self, AudioConfig};
 use cpal::HostId;
 use egui::{Color32, RichText};
-use revaanp_dsp::ENGINE_SR;
+use revaanp_dsp::{ENGINE_SR, MAX_IR_TAPS};
 use revaanp_ui::Rig;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -416,8 +416,8 @@ impl RevaanpApp {
             if !self.rig.current.ir_path.is_empty() {
                 match revaanp_ui::wav_mono_44100(&self.rig.current.ir_path) {
                     Ok(mut taps) => {
-                        if taps.len() > 16384 {
-                            taps.truncate(16384);
+                        if taps.len() > MAX_IR_TAPS {
+                            taps.truncate(MAX_IR_TAPS);
                         }
                         e.cmds.push(Cmd::Ir(taps));
                     }
