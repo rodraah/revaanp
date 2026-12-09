@@ -17,7 +17,8 @@ use crate::audio::{
 use crate::config::{self, AudioConfig};
 use cpal::HostId;
 use egui::{Color32, RichText};
-use revaanp_dsp::{ENGINE_SR, MAX_IR_TAPS};
+use revaanp_dsp::tuner::Reading;
+use revaanp_dsp::ENGINE_SR;
 use revaanp_ui::Rig;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -402,6 +403,9 @@ impl RevaanpApp {
         let Some(e) = &self.engine else {
             return;
         };
+        e.shared
+            .tuner_enabled
+            .store(self.rig.tuner_enabled, Ordering::Relaxed);
         e.cmds.push(Cmd::Params(Params::from_chain(&self.rig.dsp)));
         if self.last_amp != self.rig.current.amp_path {
             self.last_amp = self.rig.current.amp_path.clone();
@@ -414,11 +418,8 @@ impl RevaanpApp {
         if self.last_ir != self.rig.current.ir_path {
             self.last_ir = self.rig.current.ir_path.clone();
             if !self.rig.current.ir_path.is_empty() {
-                match revaanp_ui::wav_mono_44100(&self.rig.current.ir_path) {
-                    Ok(mut taps) => {
-                        if taps.len() > MAX_IR_TAPS {
-                            taps.truncate(MAX_IR_TAPS);
-                        }
+                match revaanp_ui::wav_ir_44100(&self.rig.current.ir_path) {
+                    Ok(taps) => {
                         e.cmds.push(Cmd::Ir(taps));
                     }
                     Err(err) => {
@@ -605,6 +606,14 @@ impl RevaanpApp {
             self.view = View::Config;
             return;
         }
+        self.rig.tuner = if self.rig.tuner_enabled {
+            match &self.engine {
+                Some(e) => Reading::decode(e.shared.tuner.load(Ordering::Relaxed)),
+                None => Reading::default(),
+            }
+        } else {
+            Reading::default()
+        };
         revaanp_ui::show(ctx, &mut self.rig);
         self.sync_audio();
         self.poll_stream_error();

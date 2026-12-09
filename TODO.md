@@ -4,7 +4,8 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/impl
 
 ### a corrigir: 
 
-- IRs diferentes usam nível diferente de CPU - avaliar o que pode ser (se é duração do arquivo, ou alguma outra coisa).
+- Tuner
+    - Implementado, testado e toggleable; revisar o UX/UI junto com o plugin todo depois.
 - Implementar sugestões do header do amXData
 	- EQ/ganho implementados, falta deixar equivalente ao original
 	- faltam `level` e `mix`
@@ -21,7 +22,6 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/impl
 - Transpose
 - Standalone: lembrar o RIG entre sessões (amp, IR e preset atual), como já será feito com a config de áudio.
 - UI com imagens (AMP, delay/reverb como se fossem pedais e na mesma tela)
-- Tuner
 
 ### a discutir
 

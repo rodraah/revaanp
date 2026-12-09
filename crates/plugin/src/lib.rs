@@ -36,13 +36,15 @@
 use egui::Context;
 use nih_plug::prelude::*;
 use nih_plug_egui::{create_egui_editor, EguiState};
-use revaanp_dsp::{Chain, Gen, Model, ENGINE_SR, MAX_IR_TAPS};
+use revaanp_dsp::tuner::{Reading, Tuner};
+use revaanp_dsp::{Chain, Gen, Model, ENGINE_SR};
 use revaanp_dsp::{Flavour as DspFlavour, RoomMode as DspRoomMode, RoomSize as DspRoomSize};
 use revaanp_preset::{
     DriveFlavour as PresetFlavour, Preset, ReverbMode as PresetReverbMode,
     RoomSize as PresetRoomSize,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 // ---------------------------------------------------------------------------
@@ -398,6 +400,10 @@ struct RateIo {
     len: usize,
     /// Quadros descartados por anel cheio (não deve ocorrer em regime).
     dropped: u64,
+    /// Afinador do sinal de entrada (pré-FX), a 44100 Hz como o motor.
+    tuner: Tuner,
+    /// Estado observado no último bloco de áudio.
+    tuner_enabled: bool,
 }
 
 impl Default for RateIo {
@@ -417,6 +423,8 @@ impl Default for RateIo {
             head: 0,
             len: 0,
             dropped: 0,
+            tuner: Tuner::new(),
+            tuner_enabled: false,
         }
     }
 }
@@ -445,6 +453,27 @@ impl RateIo {
         self.head = 0;
         self.len = 0;
         self.dropped = 0;
+        self.tuner.reset();
+    }
+
+    /// Habilita/desabilita a análise só na fronteira do bloco de áudio.
+    fn set_tuner_enabled(&mut self, enabled: bool, out: &AtomicU64) {
+        if self.tuner_enabled != enabled {
+            self.tuner.reset();
+            self.tuner_enabled = enabled;
+            if !enabled {
+                out.store(Reading::default().encode(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Alimenta o afinador e publica a leitura (um átomo, sem rasgo).
+    fn feed_tuner(&mut self, l: f32, r: f32, out: &AtomicU64) {
+        if self.tuner_enabled {
+            if let Some(rd) = self.tuner.push(0.5 * (l + r)) {
+                out.store(rd.encode(), Ordering::Relaxed);
+            }
+        }
     }
 
     fn push(&mut self, l: f32, r: f32) {
@@ -473,7 +502,7 @@ impl RateIo {
     }
 
     /// Um quadro do motor: consome o anel de entrada conforme a fase e processa.
-    fn engine_frame(&mut self, dsp: &mut Chain) -> [f32; 2] {
+    fn engine_frame(&mut self, dsp: &mut Chain, out: &AtomicU64) -> [f32; 2] {
         self.in_phase += self.in_step;
         while self.in_phase >= 1.0 {
             self.in_prev = self.in_cur;
@@ -489,6 +518,8 @@ impl RateIo {
         let t = self.in_phase as f32;
         let l = self.in_prev[0] + (self.in_cur[0] - self.in_prev[0]) * t;
         let r = self.in_prev[1] + (self.in_cur[1] - self.in_prev[1]) * t;
+        // Afinador ouve a entrada pré-FX (a guitarra, não o amp distorcido).
+        self.feed_tuner(l, r, out);
         let (a, b) = dsp.process(l, r);
         [a, b]
     }
@@ -496,7 +527,7 @@ impl RateIo {
     /// Processa o bloco do host in-place: empurra a entrada, gera quadros do
     /// motor sob demanda e escreve a saída reamostrada em `chans`. Fatia o
     /// bloco no tamanho do anel (um host pode mandar mais do que anunciou).
-    fn process(&mut self, dsp: &mut Chain, chans: &mut [&mut [f32]]) {
+    fn process(&mut self, dsp: &mut Chain, chans: &mut [&mut [f32]], out: &AtomicU64) {
         let n = chans.iter().map(|c| c.len()).min().unwrap_or(0);
         if n == 0 || self.ring.is_empty() {
             return;
@@ -518,7 +549,7 @@ impl RateIo {
                 self.out_phase += self.out_step;
                 while self.out_phase >= 1.0 {
                     self.out_prev = self.out_cur;
-                    self.out_cur = self.engine_frame(dsp);
+                    self.out_cur = self.engine_frame(dsp, out);
                     self.out_phase -= 1.0;
                 }
                 let t = self.out_phase as f32;
@@ -598,6 +629,11 @@ pub struct Revaanp {
     host_sr: f32,
     /// Reamostragem host <-> motor (anel + fases). `enabled=false` a 44100.
     io: RateIo,
+    /// Leitura do afinador (entrada pré-FX) publicada p/ o editor num átomo;
+    /// o áudio escreve, a UI lê — sem lock e sem tocar nos params.
+    tuner: Arc<AtomicU64>,
+    /// Controle independente dos params/presets; desligado por padrão.
+    tuner_enabled: Arc<AtomicBool>,
     /// Paths para os quais o DSP já está atualizado.
     amp_key: String,
     ir_key: String,
@@ -616,6 +652,8 @@ impl Default for Revaanp {
             editor_state: EguiState::from_size(1000, 700),
             host_sr: ENGINE_SR,
             io: RateIo::default(),
+            tuner: Arc::new(AtomicU64::new(0)),
+            tuner_enabled: Arc::new(AtomicBool::new(false)),
             amp_key: String::new(),
             ir_key: String::new(),
             dsp_version: 0,
@@ -666,12 +704,9 @@ fn set_amp(dsp: &mut Chain, model: Option<Model>) {
 }
 
 fn set_ir(dsp: &mut Chain, taps: &[f32]) {
-    let mut taps = taps.to_vec();
-    if taps.len() > MAX_IR_TAPS {
-        taps.truncate(MAX_IR_TAPS);
-    }
+    // `Ir::set` aplica o teto de taps e o corte da cauda silenciosa.
     for lane in dsp.lanes.iter_mut() {
-        lane.ir.set(&taps);
+        lane.ir.set(taps);
     }
 }
 
@@ -811,10 +846,7 @@ impl Revaanp {
     /// embutidos. Vazio = bypass.
     fn load_ir_source(path: &str, embedded: &[f32]) -> Vec<f32> {
         if !path.is_empty() {
-            if let Ok(mut taps) = revaanp_ui::wav_mono_44100(path) {
-                if taps.len() > MAX_IR_TAPS {
-                    taps.truncate(MAX_IR_TAPS);
-                }
+            if let Ok(taps) = revaanp_ui::wav_ir_44100(path) {
                 return taps;
             }
         }
@@ -981,7 +1013,7 @@ impl Revaanp {
                 set_ir(&mut rig.dsp, &[]);
                 rig.ir_label = "(nenhum)".into();
             } else if rig.load_ir(&ir_path) {
-                if let Ok(taps) = revaanp_ui::wav_mono_44100(&ir_path) {
+                if let Ok(taps) = revaanp_ui::wav_ir_44100(&ir_path) {
                     if let Ok(mut dsp) = self.dsp.lock() {
                         set_ir(&mut dsp, &taps);
                     }
@@ -1080,6 +1112,8 @@ impl Plugin for Revaanp {
             dsp.reset();
         }
         self.io.reset();
+        self.tuner
+            .store(Reading::default().encode(), Ordering::Relaxed);
     }
 
     fn process(
@@ -1097,6 +1131,10 @@ impl Plugin for Revaanp {
         }
 
         self.maybe_apply_state();
+        self.io.set_tuner_enabled(
+            self.tuner_enabled.load(Ordering::Relaxed),
+            &self.tuner,
+        );
 
         let vals = sample_params(&self.params, n as u32);
         let mut dsp = match self.dsp.lock() {
@@ -1117,12 +1155,14 @@ impl Plugin for Revaanp {
             if chans.len() == 1 {
                 let ch = &mut chans[0];
                 for s in ch.iter_mut() {
+                    self.io.feed_tuner(*s, *s, &self.tuner);
                     *s = dsp.process(*s, *s).0;
                 }
             } else {
                 let (left, right) = chans.split_at_mut(1);
                 let (l, r) = (&mut left[0], &mut right[0]);
                 for i in 0..n {
+                    self.io.feed_tuner(l[i], r[i], &self.tuner);
                     let (a, b) = dsp.process(l[i], r[i]);
                     l[i] = a;
                     r[i] = b;
@@ -1134,13 +1174,15 @@ impl Plugin for Revaanp {
         // Reamostragem host<->motor (44100) por streaming: uma única linha de
         // tempo, sem pressuposto de alinhamento por bloco (ver `RateIo`).
         let chans = buffer.as_slice();
-        self.io.process(&mut dsp, chans);
+        self.io.process(&mut dsp, chans, &self.tuner);
         ProcessStatus::Normal
     }
 
     fn editor(&mut self, _async_executor: AsyncExecutor<Self>) -> Option<Box<dyn Editor>> {
         let params = self.params.clone();
         let rig = self.rig.clone();
+        let tuner = self.tuner.clone();
+        let tuner_enabled = self.tuner_enabled.clone();
         // O `Rig` nasce com os defaults; o host restaura o projeto antes de
         // abrir o editor. Alinha os metadados (amp/IR/preset) com o `DawState`
         // restaurado JÁ aqui: sem isso a UI publica os defaults por cima do
@@ -1164,7 +1206,14 @@ impl Plugin for Revaanp {
                 // (load do projeto, recall de preset, duplicar track). Alinha
                 // metadados E knobs antes de desenhar.
                 state.before_ui(&params, &mut rig);
+                // Afinador: leitura publicada pelo áudio (fora dos params).
+                rig.tuner = if rig.tuner_enabled {
+                    Reading::decode(tuner.load(Ordering::Relaxed))
+                } else {
+                    Reading::default()
+                };
                 revaanp_ui::show(ctx, &mut rig);
+                tuner_enabled.store(rig.tuner_enabled, Ordering::Relaxed);
                 if state.knobs_from_ui(&rig) {
                     push_to_params(&params, setter, &rig.current);
                 } else {
@@ -1282,14 +1331,7 @@ impl EditorSync {
         let ir_taps = if cur.ir_path.is_empty() {
             Vec::new()
         } else {
-            revaanp_ui::wav_mono_44100(&cur.ir_path)
-                .map(|mut t| {
-                    if t.len() > MAX_IR_TAPS {
-                        t.truncate(MAX_IR_TAPS);
-                    }
-                    t
-                })
-                .unwrap_or_default()
+            revaanp_ui::wav_ir_44100(&cur.ir_path).unwrap_or_default()
         };
         if let Ok(mut d) = params.daw.write() {
             d.version = d.version.wrapping_add(1);
@@ -1480,6 +1522,7 @@ mod tests {
         let mut phase = 0.0f64;
         let step = std::f64::consts::TAU * 220.0 / host_sr;
         let (mut input_all, mut out_all) = (Vec::new(), Vec::new());
+        let tuner = AtomicU64::new(0);
         let mut produced = 0usize;
         let mut bi = 0usize;
         while produced < total {
@@ -1493,7 +1536,7 @@ mod tests {
             input_all.extend_from_slice(&l[..n]);
             {
                 let mut chans: [&mut [f32]; 2] = [&mut l[..n], &mut r[..n]];
-                io.process(&mut chain, &mut chans);
+                io.process(&mut chain, &mut chans, &tuner);
             }
             out_all.extend_from_slice(&l[..n]);
             produced += n;
@@ -1506,6 +1549,50 @@ mod tests {
             / out_all[start..].len() as f32)
             .sqrt();
         (corr, rms)
+    }
+
+    /// O afinador do plugin vê a entrada pré-FX pelo caminho reamostrado: a
+    /// senoide de 220 Hz entra a 48 kHz e sai publicada como A3.
+    #[test]
+    fn afinador_publica_a_entrada_reamostrada() {
+        let mut io = RateIo::default();
+        io.configure(48000.0, 4096);
+        let mut chain = Chain::new();
+        chain.set_sr(ENGINE_SR);
+        let out = AtomicU64::new(0);
+        io.set_tuner_enabled(true, &out);
+        let (mut l, mut r) = (vec![0.0f32; 512], vec![0.0f32; 512]);
+        let mut phase = 0.0f64;
+        let step = std::f64::consts::TAU * 220.0 / 48000.0;
+        for _ in 0..80 {
+            for i in 0..512 {
+                let v = phase.sin() as f32 * 0.3;
+                phase += step;
+                l[i] = v;
+                r[i] = v;
+            }
+            let mut chans: [&mut [f32]; 2] = [&mut l[..], &mut r[..]];
+            io.process(&mut chain, &mut chans, &out);
+        }
+        let rd = Reading::decode(out.load(Ordering::Relaxed));
+        assert!(rd.voiced(), "sem leitura do afinador");
+        let cents = 1200.0 * (rd.hz / 220.0).log2();
+        assert!(cents.abs() < 2.0, "leitura {:.2} Hz ({cents:+.2} cents)", rd.hz);
+        io.set_tuner_enabled(false, &out);
+        assert_eq!(io.tuner.reading(), Reading::default());
+        assert_eq!(Reading::decode(out.load(Ordering::Relaxed)), Reading::default());
+    }
+
+    #[test]
+    fn afinador_desligado_nao_analisa_entrada() {
+        let mut io = RateIo::default();
+        let out = AtomicU64::new(Reading::default().encode());
+        for i in 0..8192 {
+            let x = (i as f32 * 440.0 / ENGINE_SR * std::f32::consts::TAU).sin();
+            io.feed_tuner(x, x, &out);
+        }
+        assert_eq!(io.tuner.reading(), Reading::default());
+        assert_eq!(Reading::decode(out.load(Ordering::Relaxed)), Reading::default());
     }
 
     /// Onda intacta em qualquer taxa (antes dava ruído fora de 44.1 kHz) e com

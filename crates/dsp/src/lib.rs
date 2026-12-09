@@ -3,6 +3,7 @@
 pub mod amx;
 pub mod chain;
 pub mod fx;
+pub mod tuner;
 
 pub use amx::{Gen, Header, HeaderWarning, LoadError, Model};
 pub use chain::{Ambience, CabParams, Chain, Lane, UtilParams};
@@ -20,6 +21,31 @@ pub const ENGINE_SR: f32 = 44100.0;
 /// fica acima é cauda abaixo de ~-90 dB. `Ir::set` aplica o limite; os
 /// chamadores também truncam para guardar só o que o motor usa.
 pub const MAX_IR_TAPS: usize = 4096;
+
+/// Nível (relativo ao pico) abaixo do qual a cauda final da IR é silêncio.
+///
+/// -90 dB é conservador de propósito: IRs reais trazem ruído de sala até
+/// -72…-80 dB, que **não** é silêncio e não pode sumir. O corte só age em
+/// arquivos com cauda realmente silenciosa (zero-padding, exportações longas).
+pub const IR_TAIL_DB: f32 = -90.0;
+
+/// Comprimento útil de uma IR: descarta a cauda final abaixo de [`IR_TAIL_DB`]
+/// relativo ao pico, mantendo o começo intacto (o alinhamento não muda).
+///
+/// IR toda zerada devolve o tamanho original: virar fatia vazia seria bypass,
+/// ou seja, trocar silêncio por passagem direta.
+pub fn trim_ir_tail(taps: &[f32]) -> usize {
+    let peak = taps.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+    if peak == 0.0 {
+        return taps.len();
+    }
+    let thr = peak * 10f32.powf(IR_TAIL_DB / 20.0);
+    let mut n = taps.len();
+    while n > 0 && taps[n - 1].abs() <= thr {
+        n -= 1;
+    }
+    n
+}
 
 #[cfg(test)]
 mod tests {
@@ -1052,6 +1078,42 @@ mod tests {
             let esperado = if i < MAX_IR_TAPS { i as f32 } else { 0.0 };
             assert!((y - esperado).abs() < 1e-3, "tap {i}: {y} != {esperado}");
         }
+    }
+
+    /// Cauda final abaixo de -90 dB (relativo ao pico) é descartada: o começo
+    /// fica no lugar (alinhamento intacto) e o som não muda — o que saiu era
+    /// silêncio.
+    #[test]
+    fn ir_corta_cauda_silenciosa() {
+        let taps = [0.0f32, 1.0, 0.5, 1e-6, 0.0, 0.0];
+        assert_eq!(trim_ir_tail(&taps), 3);
+        let mut ir = Ir::default();
+        ir.set(&taps);
+        assert_eq!(ir.len(), 3);
+        // Impulso: a resposta é o começo da IR, sem deslocamento.
+        assert_eq!(ir.process(1.0), 0.0);
+        assert_eq!(ir.process(0.0), 1.0);
+        assert_eq!(ir.process(0.0), 0.5);
+        assert_eq!(ir.process(0.0), 0.0);
+    }
+
+    /// Cauda acima do limiar é sinal de verdade e fica.
+    #[test]
+    fn ir_preserva_cauda_acima_do_limiar() {
+        let taps = [0.5f32, 1e-4, 2e-4];
+        assert_eq!(trim_ir_tail(&taps), 3);
+    }
+
+    /// IR toda zerada não pode virar fatia vazia: vazio é bypass no `Ir`, e
+    /// trocar silêncio por passagem direta mudaria o som.
+    #[test]
+    fn ir_toda_zerada_continua_muda() {
+        let taps = [0.0f32; 64];
+        assert_eq!(trim_ir_tail(&taps), 64);
+        let mut ir = Ir::default();
+        ir.set(&taps);
+        assert_eq!(ir.len(), 64);
+        assert_eq!(ir.process(0.7), 0.0);
     }
 
     /// A otimização do produto interno (`chunks_exact` + acumuladores

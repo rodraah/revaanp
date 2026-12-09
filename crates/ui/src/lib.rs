@@ -5,6 +5,7 @@
 //! desenhados, em [`icons`]. Ver `docs/UI.md`.
 use egui::{Context, Ui};
 use icons::{Icon, IconButton};
+use revaanp_dsp::tuner::{note_from_hz, Reading};
 use revaanp_dsp::{Chain, Gen, Model};
 use revaanp_preset::{Preset, PresetStore, RecentStore};
 use std::collections::HashSet;
@@ -72,6 +73,11 @@ pub struct Rig {
     pub locked: HashSet<String>,
     pub lock_on: bool,
     pub status: String,
+    /// Leitura do afinador publicada pelo host antes de [`show`] (`hz = 0` =
+    /// sem sinal). Não é estado de preset: só exibição.
+    pub tuner: Reading,
+    /// O afinador só analisa áudio quando ativado; não é estado de preset.
+    pub tuner_enabled: bool,
     last_tap: Option<Instant>,
     amp_dir_files: Vec<String>,
     amp_dir_pos: usize,
@@ -147,6 +153,8 @@ impl Rig {
             locked: HashSet::new(),
             lock_on: false,
             status: String::new(),
+            tuner: Reading::default(),
+            tuner_enabled: false,
             last_tap: None,
             amp_dir_files: Vec::new(),
             amp_dir_pos: 0,
@@ -274,13 +282,11 @@ impl Rig {
         true
     }
 
-    /// Carrega IR WAV (máx [`revaanp_dsp::MAX_IR_TAPS`] taps).
+    /// Carrega IR WAV (máx [`revaanp_dsp::MAX_IR_TAPS`] taps, sem cauda
+    /// silenciosa).
     pub fn load_ir(&mut self, path: &str) -> bool {
-        match wav_mono_44100(path) {
-            Ok(mut taps) => {
-                if taps.len() > revaanp_dsp::MAX_IR_TAPS {
-                    taps.truncate(revaanp_dsp::MAX_IR_TAPS);
-                }
+        match wav_ir_44100(path) {
+            Ok(taps) => {
                 for l in self.dsp.lanes.iter_mut() {
                     l.ir.set(&taps);
                 }
@@ -566,6 +572,43 @@ mod tests {
         }
     }
 
+    /// Texto/cor do afinador: nota + cents, com as faixas de cor.
+    #[test]
+    fn afinador_mostra_nota_e_cents() {
+        let (t, cor) = tuner_text(Reading {
+            hz: 110.0,
+            conf: 1.0,
+        });
+        assert_eq!(t, "A2 0¢");
+        assert_eq!(cor, style::AFINADO);
+
+        // +10 cents de A2 → âmbar.
+        let desafinada = 110.0 * 2f32.powf(10.0 / 1200.0);
+        let (t, cor) = tuner_text(Reading {
+            hz: desafinada,
+            conf: 1.0,
+        });
+        assert_eq!(t, "A2 +10¢");
+        assert_eq!(cor, style::SINAL);
+
+        // Bem fora da nota: mesma nota (30 cents), em cinza.
+        let (t, cor) = tuner_text(Reading {
+            hz: 110.0 * 2f32.powf(30.0 / 1200.0),
+            conf: 1.0,
+        });
+        assert_eq!(t, "A2 +30¢");
+        assert_eq!(cor, style::TINTA2);
+
+        // Aguda com desvio negativo.
+        let b4 = 493.8833 * 2f32.powf(-5.0 / 1200.0);
+        let (t, _) = tuner_text(Reading { hz: b4, conf: 1.0 });
+        assert_eq!(t, "B4 -5¢");
+
+        // Sem sinal.
+        let (t, _) = tuner_text(Reading::default());
+        assert_eq!(t, "—");
+    }
+
     /// O host (standalone/plugin) pode não instalar o estilo; `show` garante.
     #[test]
     fn show_instala_o_estilo_do_app() {
@@ -609,6 +652,37 @@ mod tests {
         let ctx = Context::default();
         r.screen = Screen::PreFx;
         let _ = ctx.run(Default::default(), |ctx| show(ctx, &mut r));
+    }
+
+    /// A barra inferior (com o afinador) tem que caber no editor do plugin
+    /// (1000 px) — folga de 984 px para o conteúdo, já descontadas as bordas
+    /// do painel. Sem isso o undo/redo e o Lock eram cortados.
+    #[test]
+    fn barra_inferior_cabe_no_editor_do_plugin() {
+        let ctx = Context::default();
+        style::install(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let mut r = rig_for_test();
+        assert!(!r.tuner_enabled);
+        r.tuner = Reading {
+            hz: 110.0,
+            conf: 1.0,
+        };
+        r.tuner_enabled = true;
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(2000.0, 40.0));
+        let mut ui = Ui::new(
+            ctx.clone(),
+            egui::Id::new("barra_util"),
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        bar_util(&mut ui, &mut r);
+        let largura = ui.min_rect().width();
+        assert!(
+            largura <= 960.0,
+            "barra inferior com {largura:.0} px não cabe em 984 px"
+        );
     }
 
     /// Rig sem tocar no diretório de config do usuário.
@@ -676,7 +750,13 @@ mod tests {
     /// WAV mono 16 bits a 44,1 kHz com `frames` amostras em rampa (0, 1, 2…),
     /// p/ checar alinhamento/truncamento da IR.
     fn frames_wav(path: &std::path::Path, frames: u32) {
-        let data_len = frames * 2;
+        let vals: Vec<i16> = (0..frames).map(|i| i as i16).collect();
+        values_wav(path, &vals);
+    }
+
+    /// WAV mono 16 bits a 44,1 kHz com os valores dados.
+    fn values_wav(path: &std::path::Path, vals: &[i16]) {
+        let data_len = vals.len() as u32 * 2;
         let mut v = Vec::new();
         v.extend_from_slice(b"RIFF");
         v.extend_from_slice(&(36 + data_len).to_le_bytes());
@@ -690,8 +770,8 @@ mod tests {
         v.extend_from_slice(&16u16.to_le_bytes());
         v.extend_from_slice(b"data");
         v.extend_from_slice(&data_len.to_le_bytes());
-        for i in 0..frames {
-            v.extend_from_slice(&(i as i16).to_le_bytes());
+        for s in vals {
+            v.extend_from_slice(&s.to_le_bytes());
         }
         std::fs::write(path, v).unwrap();
     }
@@ -755,6 +835,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Cauda silenciosa não chega nem no motor nem no estado carregado: o
+    /// status e os taps guardados mostram o tamanho útil.
+    #[test]
+    fn ir_cauda_silenciosa_e_cortada() {
+        let dir = temp_dir("ir_cauda");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ir = dir.join("curta.wav");
+        // 100 amostras de conteúdo + 400 de silêncio (IR exportada longa).
+        let mut vals: Vec<i16> = (1..=100).collect();
+        vals.resize(500, 0);
+        values_wav(&ir, &vals);
+
+        let mut r = rig_for_test();
+        assert!(r.load_ir(&ir.to_string_lossy()), "status={}", r.status);
+        assert!(r.status.contains("100 taps"), "status={}", r.status);
+        assert_eq!(r.dsp.lanes[0].ir.len(), 100);
+        // O começo continua no lugar.
+        assert!((r.dsp.lanes[0].ir.process(1.0) - 1.0 / 32768.0).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Recall de preset não pode religar o amp só porque ele tem um arquivo:
     /// o `amp_on` salvo no preset manda.
     #[test]
@@ -801,6 +902,16 @@ fn sib_files(path: &str, exts: &[&str]) -> Vec<String> {
 }
 
 /// Lê WAV mono PCM16/24/32f → f32 @44100 (reamostra linear se preciso).
+/// Lê uma IR pronta para o motor: WAV mono reamostrado a 44,1 kHz, no teto de
+/// [`revaanp_dsp::MAX_IR_TAPS`] e sem a cauda silenciosa. É o único caminho de
+/// carga de IR — standalone, editores e recall passam por aqui.
+pub fn wav_ir_44100(path: &str) -> Result<Vec<f32>, String> {
+    let mut taps = wav_mono_44100(path)?;
+    taps.truncate(revaanp_dsp::MAX_IR_TAPS);
+    taps.truncate(revaanp_dsp::trim_ir_tail(&taps));
+    Ok(taps)
+}
+
 pub fn wav_mono_44100(path: &str) -> Result<Vec<f32>, String> {
     let d = std::fs::read(path).map_err(|e| e.to_string())?;
     if d.len() < 44 || &d[0..4] != b"RIFF" || &d[8..12] != b"WAVE" {
@@ -1176,6 +1287,69 @@ fn bar_preset(ui: &mut Ui, r: &mut Rig) {
     });
 }
 
+/// Texto e cor da leitura do afinador: nota + desvio em cents, ou "—" sem
+/// sinal. Verde até 3 cents, âmbar até 10, cinza acima — o ponteiro mostra a
+/// direção do desvio.
+fn tuner_text(rd: Reading) -> (String, egui::Color32) {
+    match note_from_hz(rd.hz) {
+        Some(n) => {
+            let c = n.cents.round() as i32;
+            let txt = if c == 0 {
+                format!("{}{} 0¢", n.name, n.octave)
+            } else {
+                format!("{}{} {:+}¢", n.name, n.octave, c)
+            };
+            let cor = if c.abs() <= 3 {
+                style::AFINADO
+            } else if c.abs() <= 10 {
+                style::SINAL
+            } else {
+                style::TINTA2
+            };
+            (txt, cor)
+        }
+        None => ("—".to_string(), style::TINTA3),
+    }
+}
+
+/// Leitura compacta do afinador na barra de utilidades: nota/cents + ponteiro
+/// de ±50 cents. Quem alimenta `r.tuner` é o host (áudio), não a UI.
+fn tuner_readout(ui: &mut Ui, rd: Reading) {
+    let (txt, cor) = tuner_text(rd);
+    let resp = ui.label(
+        egui::RichText::new(txt)
+            .font(style::fonte_mono(style::TAM_GRAFADO))
+            .color(cor),
+    );
+    let dica = if rd.voiced() {
+        format!(
+            "Afinador (A4 = 440 Hz): {:.2} Hz · confiança {:.0}%",
+            rd.hz,
+            rd.conf * 100.0
+        )
+    } else {
+        "Afinador (A4 = 440 Hz): toque uma corda".to_string()
+    };
+    resp.on_hover_text(dica);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(56.0, 14.0), egui::Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let p = ui.painter();
+    p.rect_filled(rect, egui::CornerRadius::same(3), style::RASGO);
+    let cx = rect.center().x;
+    let (topo, base) = (rect.top() + 2.0, rect.bottom() - 2.0);
+    p.line_segment(
+        [egui::pos2(cx, topo), egui::pos2(cx, base)],
+        egui::Stroke::new(1.0_f32, style::FIO),
+    );
+    if let Some(n) = note_from_hz(rd.hz) {
+        let meia = rect.width() * 0.5 - 4.0;
+        let x = cx + (n.cents / 50.0).clamp(-1.0, 1.0) * meia;
+        p.circle_filled(egui::pos2(x, rect.center().y), 3.5, cor);
+    }
+}
+
 fn step_preset(r: &mut Rig, dir: i32) {
     let names = r.store.list_names();
     if names.is_empty() {
@@ -1193,6 +1367,10 @@ fn step_preset(r: &mut Rig, dir: i32) {
 
 fn bar_util(ui: &mut Ui, r: &mut Rig) {
     ui.separator();
+    // Sliders do estilo padrão (150) não cabem na barra: a soma passa da
+    // largura do editor do plugin (1000) e corta undo/redo/Lock.
+    ui.spacing_mut().slider_width = 100.0;
+    ui.spacing_mut().item_spacing.x = 4.0;
     ui.horizontal(|ui| {
         let p = &mut r.current;
         ui.label("In");
@@ -1205,6 +1383,12 @@ fn bar_util(ui: &mut Ui, r: &mut Rig) {
             "Processa L e R em vias separadas de amp/IR. O padrão é mono (uma via) — \
              os efeitos de ambiência são sempre estéreo.",
         );
+        ui.separator();
+        ui.checkbox(&mut r.tuner_enabled, "Tuner")
+            .on_hover_text("Ativa a leitura da afinação do sinal de entrada.");
+        if r.tuner_enabled {
+            tuner_readout(ui, r.tuner);
+        }
         if ui.add(IconButton::new(Icon::Desfazer)).clicked() {
             r.undo();
         }
