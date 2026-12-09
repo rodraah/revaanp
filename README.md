@@ -28,9 +28,9 @@ The ambience stage (delay and reverb) is always stereo.
   standalone keeps its own tempo), ping-pong, feedback, mix, tone, and tap
   tempo (150–3000 ms).
 - **Reverb:** Hall and Plate modes with mix, predelay, decay, and low/high cuts.
-- **Utility bar:** input and output levels, gate threshold, mono/stereo,
-  undo/redo, and Lock amp/IR (keeps the current amp and IR when changing
-  presets).
+- **Utility bar:** input and output levels, gate threshold, mono/stereo, a
+  tuner (note and cents, pre-FX), undo/redo, and Lock amp/IR (keeps the current
+  amp and IR when changing presets).
 - **Presets:** three built-in factory presets plus user presets stored as JSON
   on disk, with save, save as, delete, favorite, and previous/next. Factory
   presets are protected and ship without amp or IR files.
@@ -126,7 +126,7 @@ It prints `SMOKE OK` on success.
 
 - Remember the current rig (amp, IR, and preset) between standalone sessions;
   the audio setup already persists.
-- Transpose (−12 to +12 semitones) and a tuner.
+- Transpose (−12 to +12 semitones).
 - Factory preset content and a fuller preset browser (tags and search).
 - UI revamp; the phase plan and design notes are in `docs/UI.md`. The current
   UI is tab-based.

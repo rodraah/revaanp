@@ -55,6 +55,7 @@ A barra global oferece:
 - **Input:** nível de entrada do App/Plugin.
 - **Gate:** redução de ruído abaixo de um limiar ajustável. (Pré-amp)
 - **Transpose:** transposição de −12 a +12 semitons. (podemos postergar isso se for difícil)
+- **Tuner:** nota mais próxima e desvio em cents do sinal de entrada (pré-FX), com A4 = 440 Hz.
 - **Input mode:** processamento mono ou estéreo.
 - **Output:** nível de saída. (Pós-amp, pré ambiências).
 - **Undo/Redo e histórico:** desfaz, refaz ou recupera estados anteriores.

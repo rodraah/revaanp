@@ -20,9 +20,10 @@ use cpal::{
     BufferSize, DeviceId, FromSample, HostId, Sample, SampleFormat, SizedSample, Stream,
     StreamConfig,
 };
+use revaanp_dsp::tuner::Tuner;
 use revaanp_dsp::{Chain, Flavour, Lane, Model, RoomMode, RoomSize, ENGINE_SR};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Taxa nativa do motor, em Hz.
@@ -209,6 +210,11 @@ pub struct Shared {
     pub in_resync: AtomicU64,
     /// Profundidade do anel (quadros de entrada) na última callback de saída.
     pub in_depth: AtomicU64,
+    /// Leitura do afinador (entrada pré-FX) publicada pelo motor, empacotada
+    /// por `Reading::encode` num só átomo (UI lê, áudio escreve).
+    pub tuner: AtomicU64,
+    /// Controle UI → áudio; desligado evita executar a análise YIN.
+    pub tuner_enabled: AtomicBool,
     /// Primeiro erro de stream desde a última leitura da UI. Disputado só pelo
     /// callback de erro (raro, `try_lock`) e pela UI (leitura esporádica).
     pub stream_error: Mutex<Option<String>>,
@@ -587,6 +593,10 @@ struct EngineState {
     test_phase: f64,
     // Controle de fluxo do anel de entrada.
     ring_over: f64,
+    /// Afinador do sinal de entrada (pré-FX, mono L+R). Só publica leitura.
+    tuner: Tuner,
+    /// Estado observado no último bloco de saída.
+    tuner_enabled: bool,
 }
 
 impl EngineState {
@@ -613,6 +623,21 @@ impl EngineState {
             test_left: 0,
             test_phase: 0.0,
             ring_over: 0.0,
+            tuner: Tuner::new(),
+            tuner_enabled: false,
+        }
+    }
+
+    /// Atualiza o estado do afinador sem alocar nem bloquear o callback.
+    fn set_tuner_enabled(&mut self, enabled: bool, shared: &Shared) {
+        if self.tuner_enabled != enabled {
+            self.tuner.reset();
+            self.tuner_enabled = enabled;
+            if !enabled {
+                shared
+                    .tuner
+                    .store(revaanp_dsp::tuner::Reading::default().encode(), Ordering::Relaxed);
+            }
         }
     }
 
@@ -691,6 +716,12 @@ impl EngineState {
         let t = self.in_phase as f32;
         let l = self.in_prev_l + (self.in_cur_l - self.in_prev_l) * t;
         let r = self.in_prev_r + (self.in_cur_r - self.in_prev_r) * t;
+        // Afinador ouve a entrada pré-FX (a guitarra, não o amp distorcido).
+        if self.tuner_enabled {
+            if let Some(rd) = self.tuner.push(0.5 * (l + r)) {
+                shared.tuner.store(rd.encode(), Ordering::Relaxed);
+            }
+        }
         let (mut ol, mut or) = self.chain.process(l, r);
         shared.clock.fetch_add(1, Ordering::Relaxed);
         if self.test_left > 0 {
@@ -741,6 +772,8 @@ fn run_output<T>(
 ) where
     T: SizedSample + FromSample<f32>,
 {
+    let tuner_enabled = shared.tuner_enabled.load(Ordering::Relaxed);
+    st.set_tuner_enabled(tuner_enabled, shared);
     // Comandos pendentes da UI (aplicados antes de renderizar o bloco).
     if let Some(mut pending) = cmds.take() {
         while let Some(c) = pending.pop_front() {
@@ -1013,6 +1046,8 @@ pub fn connect(
         in_held: AtomicU64::new(0),
         in_resync: AtomicU64::new(0),
         in_depth: AtomicU64::new(0),
+        tuner: AtomicU64::new(0),
+        tuner_enabled: AtomicBool::new(false),
         stream_error: Mutex::new(None),
     });
     // Capacidade de 1 s de entrada: folga p/ rajadas; o alvo real (~1 bloco) é
@@ -1443,6 +1478,8 @@ mod tests {
             in_held: AtomicU64::new(0),
             in_resync: AtomicU64::new(0),
             in_depth: AtomicU64::new(0),
+            tuner: AtomicU64::new(0),
+            tuner_enabled: AtomicBool::new(false),
             stream_error: Mutex::new(None),
         }
     }
@@ -1459,6 +1496,60 @@ mod tests {
             }
             assert!(r.is_empty());
         }
+    }
+
+    /// O afinador do standalone publica a entrada pré-FX no átomo: uma
+    /// senoide de A2 no anel vira "A2" na UI, sem passar pelo amp/IR.
+    #[test]
+    fn afinador_publica_a_entrada() {
+        let shared = new_shared();
+        shared.tuner_enabled.store(true, Ordering::Relaxed);
+        let ring = FrameRing::with_capacity(44100);
+        let mut st = EngineState::new(44100, 44100);
+        st.set_tuner_enabled(true, &shared);
+        let n = 22050; // 0,5 s
+        for i in 0..n {
+            let ph = i as f64 * 110.0 / 44100.0;
+            let s = (ph * std::f64::consts::TAU).sin() as f32 * 0.3;
+            assert!(ring.push(s, s));
+        }
+        // 1 amostra do device = 1 quadro do motor nesta taxa.
+        for _ in 0..n {
+            st.engine_frame(&ring, &shared);
+        }
+        let rd = revaanp_dsp::tuner::Reading::decode(shared.tuner.load(Ordering::Relaxed));
+        assert!(rd.voiced(), "sem leitura do afinador");
+        let cents = 1200.0 * (rd.hz / 110.0).log2();
+        assert!(cents.abs() < 2.0, "leitura {:.2} Hz ({cents:+.2} cents)", rd.hz);
+        st.set_tuner_enabled(false, &shared);
+        assert_eq!(
+            st.tuner.reading(),
+            revaanp_dsp::tuner::Reading::default()
+        );
+        assert_eq!(
+            revaanp_dsp::tuner::Reading::decode(shared.tuner.load(Ordering::Relaxed)),
+            revaanp_dsp::tuner::Reading::default()
+        );
+    }
+
+    #[test]
+    fn afinador_desligado_nao_analisa_entrada() {
+        let shared = new_shared();
+        let ring = FrameRing::with_capacity(44100);
+        let mut st = EngineState::new(44100, 44100);
+        for i in 0..8192 {
+            let ph = i as f64 * 440.0 / 44100.0;
+            let s = (ph * std::f64::consts::TAU).sin() as f32 * 0.3;
+            assert!(ring.push(s, s));
+        }
+        for _ in 0..8192 {
+            st.engine_frame(&ring, &shared);
+        }
+        assert_eq!(st.tuner.reading(), revaanp_dsp::tuner::Reading::default());
+        assert_eq!(
+            revaanp_dsp::tuner::Reading::decode(shared.tuner.load(Ordering::Relaxed)),
+            revaanp_dsp::tuner::Reading::default()
+        );
     }
 
     #[test]

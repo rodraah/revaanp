@@ -242,5 +242,7 @@ Encontrados ao mapear a UI para o redesign:
 4. O gate não tem on/off (a spec trata como módulo).
 5. `Transpose` existe no TODO e não existe no DSP.
 6. Não há medidor no DSP (qualquer VU exige um `AtomicU32` novo no
-   `Chain::process`).
+   `Chain::process`). O afinador já usa esse caminho fora do `Chain` — um
+   `AtomicU64` no host, escrito no áudio e lido pela UI —, então um VU pode
+   seguir o mesmo padrão.
 7. `store.list_names()` aloca um `Vec<String>` **todo frame**.

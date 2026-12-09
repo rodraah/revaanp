@@ -33,6 +33,8 @@ pub const TINTA2: Color32 = Color32::from_rgb(0x99, 0xA3, 0xB0);
 pub const TINTA3: Color32 = Color32::from_rgb(0x66, 0x70, 0x80);
 /// Só erro.
 pub const ERRO: Color32 = Color32::from_rgb(0xD2, 0x60, 0x4F);
+/// Corda afinada (afinador): verde suave, o único verde da paleta.
+pub const AFINADO: Color32 = Color32::from_rgb(0x7C, 0xC4, 0x8A);
 
 // ------------------------------ tipografia ----------------------------------
 

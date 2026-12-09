@@ -3,6 +3,7 @@
 pub mod amx;
 pub mod chain;
 pub mod fx;
+pub mod tuner;
 
 pub use amx::{Gen, Header, HeaderWarning, LoadError, Model};
 pub use chain::{Ambience, CabParams, Chain, Lane, UtilParams};
