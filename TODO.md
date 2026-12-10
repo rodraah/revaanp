@@ -1,18 +1,17 @@
 ## revannp - TODO!
 
-mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/implementado E testado, adicionar algo aqui quando o usuário pedir alguma correção/feature.
+Mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/implementado E testado, adicionar algo aqui quando o usuário pedir alguma correção/feature.
 
 ### a corrigir: 
 
-- Tuner
-    - Implementado, testado e toggleable; revisar o UX/UI junto com o plugin todo depois.
-- Implementar sugestões do header do amXData
-	- EQ/ganho implementados, falta deixar equivalente ao original
-	- faltam `level` e `mix`
+- Tirar mensagens de status e erro da barra superior - Talvez esconder atrás de uma opção, ou combinação escondida dentro do App/plugin.
 
 ### adiado
 
 - revamp da UI
+- Implementar sugestões do header do amXData
+	- EQ/ganho implementados, falta deixar equivalente ao original
+	- faltam `level` e `mix`
 
 ### a implementar no futuro: 
 
@@ -28,5 +27,4 @@ mantenha esse documento sempre atualizado - RETIRAR o que já foi corrigido/impl
 ### quando estiver pronto para release:
 
 - Ajustar range dos knobs, deixar mais intuitivo e "limitar" para controles normalmente usados na guitarra.
-- Tirar mensagens de status e erro da barra superior - Talvez esconder atrás de uma opção, ou combinação escondida dentro do App/plugin.
 - Trabalhar na qualidade dos efeitos - Delay, Reverb, Drive.
